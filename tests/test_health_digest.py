@@ -336,6 +336,56 @@ def test_agora_unreachable_need_with_service_json_hint(tmp_path):
     assert "/ah/.agora/service.json" in action   # 建议动作落到具体排查点
 
 
+def test_agora_missing_task_live_dangling_need_terminal_silent(tmp_path):
+    """plaza 查无（404→missing）：非终态在办回合计「悬空」问题；账本终态
+    条目的悬空引用＝历史余音，只计数不进行动清单。"""
+    now = 1_000_000.0
+    make_instance(tmp_path, "demo-issue-agent", mode="agora", agora_home="/ah",
+                  issues={"7": ("active", "ag-1"), "8": ("done", "ag-2"),
+                          "9": ("blocked", "ag-3", "dc9")})
+    tasks = {
+        "ag-1": {"client_key": "", "state": "missing", "created": 0.0,
+                 "awaiting_external": False, "title": "", "error": ""},
+        "ag-2": {"client_key": "", "state": "missing", "created": 0.0,
+                 "awaiting_external": False, "title": "", "error": ""},
+        "ag-3": {"client_key": "", "state": "missing", "created": 0.0,
+                 "awaiting_external": False, "title": "", "error": ""},
+    }
+    rc, text = run_digest(tmp_path, now=now, service_state=lambda svc: "active",
+                          journal_reader=lambda svc: "", agora_probe=ok_probe(tasks))
+    assert rc == 1                        # 唯一 need＝在办悬空；#9 blocked dc＝知悉
+    assert "在飞任务 0" in text           # 悬空不入在飞分桶
+    assert "悬空 3" in text and "非终态 1" in text
+    action = action_list(text)
+    assert "在 plaza 查无" in action
+    assert "ag-2" not in action and "ag-3" not in action   # 终态悬空不点名
+
+
+def test_systemd_calls_inject_user_bus_env(monkeypatch):
+    """cron 面无 XDG_RUNTIME_DIR：systemctl 调用注入 /run/user/<uid>；
+    真会话值不被覆写。"""
+    seen = []
+
+    class _Proc:
+        returncode = 0
+        stdout = "active\n"
+
+    def fake_run(cmd, **kwargs):
+        seen.append(kwargs.get("env"))
+        return _Proc()
+
+    monkeypatch.setattr(health_digest.subprocess, "run", fake_run)
+    assert health_digest._systemd_state("demo") == "active"
+    health_digest._systemd_restart("demo")
+    injected = f"/run/user/{os.getuid()}"
+    assert seen[0].get("XDG_RUNTIME_DIR") == injected
+    assert seen[1].get("XDG_RUNTIME_DIR") == injected
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/custom")
+    seen.clear()
+    health_digest._systemd_state("demo")
+    assert seen[0]["XDG_RUNTIME_DIR"] == "/custom"
+
+
 # --- 汇总与鲁棒性 ---------------------------------------------------------------
 
 def test_multi_instance_partial_failure_keeps_other_sections(tmp_path):
@@ -405,7 +455,6 @@ def test_local_consumer_repo_list_pinned():
     assert health_digest._LOCAL_CONSUMER_REPOS == (
         "~/.dotfiles",
         "~/issue-agent",
-        "~/.dotfiles/.tmux/plugins/tmux-agent-indicator",
     )
 
 
@@ -550,6 +599,57 @@ def test_default_probe_http_roundtrip(tmp_path):
     assert paths[0] == "/doctor"
     assert sorted(paths[1:]) == ["/board", "/board"]
     assert all(r["token"] == ROOT_TOKEN for r in server.requests)
+
+
+def test_default_probe_task_404_missing_and_500_unreachable(tmp_path):
+    """/board 单任务 404＝悬空（missing）非整体不可达；非 404（500）仍不可达。"""
+    class _MissingBoard(_RecordingHandler):
+        def _handle(self):
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            body_json = json.loads(
+                self.rfile.read(length) or b"{}") if length else None
+            if parsed.path == "/doctor":
+                status, payload = 200, {"ok": True}
+            elif parsed.path == "/board" and body_json["task"] == "ag-9":
+                status, payload = 404, {"error": {"code": "not_found",
+                                                  "message": "task ag-9 不存在"}}
+            elif parsed.path == "/board" and body_json["task"] == "ag-5":
+                status, payload = 500, {"error": "boom"}
+            elif parsed.path == "/board":
+                status, payload = 200, {"task": {
+                    "client_key": "demo-issue-agent:issue-7:note-1",
+                    "state": "running", "created": 1234.5, "title": "t",
+                    "delivery": {}}}
+            else:
+                status, payload = 404, {"error": "not found"}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = _handle
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MissingBoard)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        home = write_agora_home(tmp_path, server.server_address[1])
+        result = health_digest._agora_probe(home, "demo-issue-agent",
+                                            ["ag-1", "ag-9"], timeout_s=5)
+        assert result["ok"] is True
+        assert result["tasks"]["ag-1"]["state"] == "running"
+        assert result["tasks"]["ag-9"]["state"] == "missing"
+        result = health_digest._agora_probe(home, "demo-issue-agent",
+                                            ["ag-1", "ag-5"], timeout_s=5)
+        assert result["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_default_probe_root_token_v3_json_form(tmp_path):

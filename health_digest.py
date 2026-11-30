@@ -13,8 +13,8 @@ stdout 输出中文可读摘要——首行执行摘要「结论：…」一眼�
 - 知悉即可＝正常业务态：账本 blocked 且 delivery_commit 在案＝修复
   已就绪等 PR 合并（等人工合并不是故障，不计 rc——有意变更）；
 - 需要处理＝真故障：服务非 active、config/账本不可读、blocked 无
-  delivery_commit、agora 不可达、在飞卡死、本地消费仓落后/fetch 失败，
-  每项附具体建议动作。
+  delivery_commit、agora 不可达、在飞卡死、在办悬空（plaza 查无）、
+  本地消费仓落后/fetch 失败，每项附具体建议动作。
 
 僵滞三查（ag-754139，查「活着但僵了」）：P1 非终态 claimed_at 超 6h
 （shortcut: 心跳断流无外部 API 面，并入 P1 静默语义）；P2
@@ -29,7 +29,8 @@ blocked/pending 计数（pending＝claim 后在办占位，只计数不计问题
 ④ execution_mode=agora 实例：agorad 可达性（POST /doctor，root 牌）
 ＋本服务任务（client_key 前缀 <svc>:issue-，按账本 agora_task_id 对账）
 在飞分桶计数（健康/排队/卡死）与最老 awaiting_external 年龄；blocked
-卡死逐单点名（tid/标题/delivery.error/年龄）计问题。
+卡死逐单点名（tid/标题/delivery.error/年龄）计问题；task 404＝plaza
+查无（悬空）——账本终态引用静默计数，非终态在办回合计悬空问题。
 末尾全局检查⑤：固定清单本地消费仓（cron/daemon 读本地文件，agora
 合并只推远端不拉＝功能静默空转）逐仓 git fetch 后比 HEAD..@{u}，
 落后或 fetch 失败＝问题；dirty 只附注。
@@ -45,6 +46,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,17 +89,26 @@ def _iid_sort_key(iid):
 _LOCAL_CONSUMER_REPOS = (
     "~/.dotfiles",
     "~/issue-agent",
-    "~/.dotfiles/.tmux/plugins/tmux-agent-indicator",
 )
 
 
 # ---- 缺省 seam 实现（真实环境） ----------------------------------------------
 
+def _systemd_env():
+    """cron 面无 XDG_RUNTIME_DIR：systemctl --user 连不上 user bus，空输出
+    rc=1 被读成 unknown（journal 直读文件免疫）；补 /run/user/<uid>，
+    setdefault 不覆写真会话值。"""
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return env
+
+
 def _systemd_state(svc):
     """systemctl --user is-active <svc> 的状态词（active/inactive/failed/…）。"""
     try:
         proc = subprocess.run(["systemctl", "--user", "is-active", svc],
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, timeout=10,
+                              env=_systemd_env())
         return proc.stdout.strip() or f"unknown(rc={proc.returncode})"
     except (OSError, subprocess.SubprocessError) as exc:
         return f"unknown({type(exc).__name__})"
@@ -110,7 +121,8 @@ def _systemd_restart(svc):
     阶段走完才算结论，避免在途重启被误报失败。"""
     try:
         proc = subprocess.run(["systemctl", "--user", "restart", svc],
-                              capture_output=True, timeout=120)
+                              capture_output=True, timeout=120,
+                              env=_systemd_env())
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -167,7 +179,16 @@ def _agora_probe(agora_home, service_name, task_ids, timeout_s=3.0):
         call("/doctor", {})
         tasks = {}
         for tid in task_ids:
-            payload = call("/board", {"task": tid})
+            try:
+                payload = call("/board", {"task": tid})
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                # plaza 查无此任务（重建/换账残留）＝悬空，不作不可达
+                tasks[tid] = {"client_key": "", "state": "missing",
+                              "created": 0.0, "title": "", "error": "",
+                              "awaiting_external": False}
+                continue
             if not isinstance(payload, dict):  # 200 但协议外响应体（null/[]）
                 raise ValueError(f"/board {tid}: non-dict response")
             row = payload.get("task")
@@ -273,7 +294,8 @@ def check_instance(svc, config_root, state_root, now, service_state,
     tail_items = []
     ledger_path = state_root / svc / "state.json"
     ledger_unreadable = False
-    blocked_nodc, blocked_dc, pending, task_ids = [], [], 0, []
+    blocked_nodc, blocked_dc, pending = [], [], 0
+    task_ids, tid_status = [], {}
     if not ledger_path.exists():
         emit("账本: 无（尚未写过）")
     else:
@@ -297,6 +319,8 @@ def check_instance(svc, config_root, state_root, now, service_state,
                                   key=_iid_sort_key)
             task_ids = sorted({e["agora_task_id"] for _, e in entries
                                if e.get("agora_task_id")})
+            tid_status = {e["agora_task_id"]: e.get("status")
+                          for _, e in entries if e.get("agora_task_id")}
             emit(f"账本: blocked {len(blocked_ids)} / pending {pending}")
 
             # P1 回合僵滞（非终态 claim>6h＝收口方僵死）＋P2 欠账滞留
@@ -368,6 +392,10 @@ def check_instance(svc, config_root, state_root, now, service_state,
         else:
             rows = {tid: r for tid, r in result["tasks"].items()
                     if r["client_key"].startswith(f"{svc}:issue-")}
+            dangling = [tid for tid, r in result["tasks"].items()
+                        if r["state"] == "missing"]
+            live_dangling = [tid for tid in dangling
+                             if tid_status.get(tid) not in _LEDGER_TERMINAL]
             inflight = {tid: r for tid, r in rows.items()
                         if r["state"] not in _TERMINAL_STATES}
             blocked = sorted(
@@ -392,7 +420,14 @@ def check_instance(svc, config_root, state_root, now, service_state,
                 tail_items.append((_NEED, f"{svc}: agora 卡死 {tid} {title}："
                               f"{err}；{task_age}——面板评论『重试』重派"
                               "或『取消任务』归档"))
-            agora_face_problem = bool(blocked)
+            if dangling:
+                emit(f"  - agora 账本悬空 {len(dangling)} 个 task id"
+                     f"（plaza 查无；非终态 {len(live_dangling)}）")
+            if live_dangling:
+                tail_items.append((_NEED, f"{svc}: {len(live_dangling)} 个"
+                              "在办回合的 agora 任务在 plaza 查无（plaza 重建/"
+                              "换账后残留）——对应 issue 重派或清理账本引用"))
+            agora_face_problem = bool(blocked) or bool(live_dangling)
 
     # journal 分级判据：账本/agora 面有现行问题＝同源「需要处理」，
     # 否则 24h 窗口余音＝「无需处理」（自愈时点：最迟明晨）。
