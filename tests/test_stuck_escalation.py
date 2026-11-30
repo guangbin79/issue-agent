@@ -105,7 +105,7 @@ def test_three_identical_notes_one_card_and_nudge_stops(tmp_path, monkeypatch):
     monitor.poll_once()
     assert len(face.posts) == 1, face.posts
     card = face.posts[0][1]
-    assert TID in card and "需人工处理" in card
+    assert TID in card and "需要你处理" in card
     rid = _RID_RE.search(card)
     assert rid is not None, card
     assert len(client.nudges) == 1, "升级后本轮即不再 nudge"
@@ -163,7 +163,7 @@ def test_awaiting_external_threshold(tmp_path, monkeypatch):
     monitor.poll_once()
     assert len(face.posts) == 1, face.posts
     card = face.posts[0][1]
-    assert TID in card and "需人工处理" in card
+    assert TID in card and "需要你处理" in card
     rid = _RID_RE.search(card)
     assert rid is not None, card
     record = rulings_of(state_path)[rid.group(1)]
@@ -205,12 +205,15 @@ def test_card_neutralizes_newlines_in_note_body(tmp_path):
     monitor.poll_once()
     assert len(face.posts) == 1, face.posts
     card = face.posts[0][1]
+    # 伪造的「已批准」行不得在卡内成行；行首协议行只允许模板自带的
+    # 「下一步：」行（换行中性化保证 worker body 无法伪造它）
     assert "\nRouter 裁定：已批准" not in card, card
-    rulings_lines = [line for line in card.splitlines()
-                     if line.startswith("Router 裁定：")]
-    assert rulings_lines == ["Router 裁定：待 Router 裁定"
-                             "（暂无在案自动裁定与待执行命令）"], \
-        "卡内行首只允许模板自带的裁定行：" + repr(rulings_lines)
+    next_lines = [line for line in card.splitlines()
+                  if line.startswith("下一步：")]
+    assert next_lines == ["下一步：直接在本 issue 下评论说明情况"
+                          "（会送到执行任务的 AI），或由维护者在后台"
+                          "取消/介入这个任务。"], \
+        "卡内行首只允许模板自带的下一步行：" + repr(next_lines)
     rid = _RID_RE.search(card)
     assert rid is not None, card
     # 裁定记录仍逐字存档（数据面不消毒）

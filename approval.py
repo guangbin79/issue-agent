@@ -64,25 +64,26 @@ class CommentApproval:
         body = comment.get("body") or ""
         login = ((comment.get("user") or {}).get("login")) or ""
         if login not in self._approvers:
-            self._reject(iid, f"账号 {login or '未知'} 不在批准白名单，未执行")
+            self._reject(iid, f"账号 {login or '未知'} 不在批准白名单")
             return
         m = APPROVAL_RE.fullmatch(body.strip())
         if m is None:
-            self._reject(iid, "回读正文与「批准 <裁定id>」严格格式不符"
-                          "（疑似篡改），未执行")
+            self._reject(iid, "评论内容与「批准 <裁定id>」严格格式不符"
+                              "（疑似被篡改）")
             return
         rid = m.group(1)
         ruling = self._monitor.ruling_get(rid)
         if ruling is None:
-            self._reject(iid, f"未知裁定 id {rid}（store 无此记录），未执行")
+            self._reject(iid, f"未知裁定 id {rid}（后台无此记录）")
             return
         if ruling.get("iid") != iid:
             # 公示绑定：裁定只可在其处置卡公示的 issue 面板上批准
             self._reject(iid, f"裁定 {rid} 公示于 issue#{ruling.get('iid')}"
-                          "，非本 issue 面板，未执行")
+                              "，非本 issue 面板")
             return
         if ruling.get("consumed"):
-            self._reject(iid, f"裁定 {rid} 已消费，重放拒绝（单用途）")
+            self._reject(iid, f"裁定 {rid} 已消费（已执行过一次），不能重复"
+                              "批准")
             return
         params = ruling.get("params") if isinstance(
             ruling.get("params"), dict) else {}
@@ -91,8 +92,8 @@ class CommentApproval:
         if ruling.get("action") != "task_update" \
                 or not isinstance(tid, str) or not tid \
                 or not isinstance(new_cmd, str) or not new_cmd.strip():
-            self._reject(iid, f"裁定 {rid} 非 v1 可执行面"
-                          "（仅 task_update verify_cmd），未执行")
+            self._reject(iid, f"裁定 {rid} 不支持自动执行"
+                              "（目前仅支持 task_update）")
             return
         try:
             task = self._agora.board(tid).get("task")
@@ -107,42 +108,44 @@ class CommentApproval:
         if current == new_cmd:
             # 幂等保护：上次执行已落账（回包丢失形态）——零重发收口＋消费
             self._done(iid, rid, tid,
-                       f"verify_cmd 已与公示裁定同值，幂等收口（零重发）")
+                       "检查命令早已是批准的新值，之前已执行过，无需重复"
+                       "执行")
             return
         if not isinstance(current, str) \
                 or current != params.get("verify_cmd_old"):
-            self._reject(iid, f"任务 {tid} 的 verify_cmd 已偏离公示基线"
-                          "（board 现值既非旧值也非新值、或形态不可读），"
-                          "未执行、未消费，需重新裁定")
+            self._reject(iid, f"任务 {tid} 的检查命令已偏离批准时的记录"
+                              "（后台现值既非旧值也非新值、或不可读）")
             return
         try:
             # 参数逐字节来自公示裁定——本调用是执行器唯一 root 面
             self._agora.root_task_update(tid, new_cmd)
         except _AGORA_ERRORS as exc:
-            self._fail(iid, rid, f"task_update 执行失败：{exc}")
+            self._fail(iid, rid, f"后台执行失败：{exc}")
             return
-        self._done(iid, rid, tid, f"verify_cmd ← {new_cmd}"
-                   "（与公示裁定逐字节一致）")
+        self._done(iid, rid, tid, f"检查命令已更新为 {new_cmd}"
+                   "（与批准内容逐字一致）")
 
     # ---- 出口三型：拒绝（不执行）／失败（转人工）／完成（收口＋消费） ----
 
     def _reject(self, iid, why):
         self._journal(f"approval: issue#{iid} rejected: {why}")
-        self._reply(iid, f"【批准拒绝】{why}。")
+        self._reply(iid, f"❌ 批准未执行：{why}。")
 
     def _fail(self, iid, rid, why):
         self._journal(f"approval: issue#{iid} ruling {rid} failed: {why}")
-        self._reply(iid, f"【批准执行失败｜裁定 {rid}】{why}；已转人工处理"
-                      "（不自动重试、未标记消费——重新评论"
-                      f"「批准 {rid}」即人工重试通道）。")
+        self._reply(iid, f"⚠️ 批准执行失败（裁定 {rid}）：{why}\n"
+                         "下一步：重新发一条「批准 "
+                         f"{rid}」评论即可重试（若上次实际已成功，会自动"
+                         "识别、不会重复执行）。")
 
     def _done(self, iid, rid, tid, what):
         consumed = self._monitor.ruling_mark_consumed(rid)
-        suffix = "裁定标记已消费。" if consumed else \
-            "警告：消费标记落盘失败（重启后该裁定可被重放）。"
+        suffix = "该裁定已关闭。" if consumed else \
+            "⚠️ 关闭标记保存失败（重启后该批准可能被重复执行）。"
         self._journal(f"approval: issue#{iid} ruling {rid} done on {tid}"
                       f" (consumed={consumed})")
-        self._reply(iid, f"【批准执行｜裁定 {rid}】任务 {tid}：{what}；{suffix}")
+        self._reply(iid, f"✅ 批准执行成功（裁定 {rid}）：任务 {tid} "
+                         f"{what}；{suffix}")
 
     def _reply(self, iid, text):
         """回评尽力而为：通道异常只 journal，不反噬执行结果。"""

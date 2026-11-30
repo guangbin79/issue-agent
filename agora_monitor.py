@@ -221,9 +221,9 @@ _REVERIFY_DELAY_S = 300
 # 报警面（issue 评论），不再 reverify。
 _MAX_AUTO_REVERIFY = 2
 _REVERIFY_EXHAUSTED_TEXT = (
-    "agora 任务 {tid} verify 机械失败驻留 done，自动 reverify 预算（{n} 次）"
-    "已用尽，需要人工处理。\n处置：维护者在 agora 服务面 reverify 重排，"
-    "或取消任务归档。")
+    "⚠️ 任务 {tid} 卡住了：任务显示完成，但自动检查一直没成功"
+    "（已自动重试 {n} 次）。"
+    "\n下一步：需要维护者人工在后台重排或取消这个任务。")
 
 # ag-03f9f3：账本补登记重试节流（秒）。休眠任务（blocked/交付失败释放
 # 后无人处置）每轮补登记会制造 register→board→release 逐轮抖动（幻影
@@ -730,11 +730,11 @@ class AgoraMonitor:
         self._stall_row_save(tid, st)
         self._comment_once(
             iid, tid,
-            f"agora 任务 {tid} 自动判僵（nudge×2＋自动重派一次后仍零板面"
-            f"活动超 {self._stall_timeout // 60} 分钟），已释放本实例占用，"
-            "需要人工处理。\n处置：在本 issue 追加评论会直达该 worker"
-            "（post(kind=question) 唤醒通道）；或由维护者在 agora 服务面"
-            "取消/介入该任务。",
+            f"⏸ 任务 {tid} 长时间没动静（自动催了 2 次、自动重跑 1 次都没"
+            f"反应，超过 {self._stall_timeout // 60} 分钟），我先把它停了，"
+            "腾出处理名额。"
+            "\n下一步：在本 issue 下评论就能联系到执行任务的 AI；或在后台"
+            "取消这个任务。",
             mark="blocked")
         self.release(iid, tid)
         self._journal(f"agora-monitor: issue#{iid} task {tid} stalled after "
@@ -743,13 +743,15 @@ class AgoraMonitor:
     # ---- 死等升级：处置卡＋裁定 store（ag-791c36）----
 
     def _stuck_card(self, tid, rid, fact) -> str:
-        """处置卡文案：任务 id＋卡点事实＋Router 裁定行＋需人工处理＋
-        裁定 id（uuid4 短形）。Router 裁定目前无在案持久面（问答经
-        answer 即时闭环）——恒写「待 Router 裁定」，有裁定源后此行替换。"""
-        return (f"【死等处置卡｜任务 {tid}｜裁定id {rid}】需人工处理\n"
-                f"卡点事实：{fact}\n"
-                "Router 裁定：待 Router 裁定（暂无在案自动裁定与待执行"
-                "命令）")
+        """处置卡文案（大白话定稿 ag-c683cd）：一句话结论＋卡点＋下一步＋
+        折叠技术细节（任务 id＋裁定 id——「批准 <裁定id>」面板指令依赖
+        该 id 在评论体中可引用；Router 下轮亦依赖卡体协议字段）。"""
+        return (f"⚠️ 任务 {tid} 卡住了，需要你处理。\n"
+                f"卡点：{fact}\n"
+                "下一步：直接在本 issue 下评论说明情况（会送到执行任务的 "
+                "AI），或由维护者在后台取消/介入这个任务。"
+                "\n\n<details><summary>展开查看：技术细节（任务id／裁定id）"
+                f"</summary>\n任务 {tid}｜裁定id {rid}\n</details>")
 
     def _stuck_on_note(self, iid, tid, body):
         """同文 note 死等检测：连续逐字相同 worker note 计数，达
@@ -781,10 +783,10 @@ class AgoraMonitor:
                 "time": time.time()}
             card = self._stuck_card(
                 tid, rid,
-                f"worker 已连续 {row['rounds']} 轮发送逐字相同的 note"
-                f"（等待外部处置，自动催办已停止）。note 原文："
+                f"执行 AI 已连续 {row['rounds']} 轮发送完全相同的内容"
+                f"（在等外部处理，自动催办已停止）。原文："
                 + " ⏎ ".join(body.splitlines()))  # R1-F4：换行中性化，
-            # 防 body 伪造卡内协议行（如假「Router 裁定：」行）；
+            # 防 body 伪造卡内协议行（如假「卡点：」行）；
             # ruling store params.body 仍逐字存档（数据面不消毒）
         try:
             _stuck_store_save(self._state_path, store)
@@ -845,8 +847,8 @@ class AgoraMonitor:
                 "time": now}
             card = self._stuck_card(
                 tid, rid,
-                f"任务已 done 且交付 awaiting_external 持续 {int(elapsed)} 秒"
-                f"（超阈值 {self._stuck_await_s} 秒）无进展，自动催办已停止。")
+                f"任务显示已完成，但交付确认一直没完成（已等 {int(elapsed)} "
+                f"秒，超过 {self._stuck_await_s} 秒阈值），自动催办已停止。")
             try:
                 _stuck_store_save(self._state_path, store)
             except OSError as exc:
@@ -1085,8 +1087,9 @@ class AgoraMonitor:
         关单/取消语义）。终态评论经 finalized 标记只发一次。"""
         if task_state == "cancelled":
             self._comment_once(iid, tid,
-                               f"agora 任务 {tid} 已取消（board 口径，非质量"
-                               "结论）；issue 待人工跟进。",
+                               f"🛑 任务 {tid} 已取消（后台操作，不代表改动"
+                               "质量有问题）。这个 issue 接下来需要你自己"
+                               "跟进。",
                                mark="cancelled")
         else:
             self._report_comment(iid, tid, delivery.get("commit"))
@@ -1099,15 +1102,15 @@ class AgoraMonitor:
         """blocked 收口（delivery.failed＝push 类失败回评具体错误）＋处置
         提示行（ag-1c7315：面板上的人知道有「重试／取消任务」这双手）。"""
         if delivery.get("status") == "failed":
-            text = (f"agora 任务 {tid} 外部交付 push_failed"
-                    f"（{delivery.get('error') or 'unknown'}）")
+            text = (f"⚠️ 任务 {tid} 卡住了：改动推送失败。"
+                    f"\n卡点：{delivery.get('error') or 'unknown'}"
+                    "\n下一步：评论「重试」让我再试一次；或评论「取消任务」"
+                    "结束这个任务。")
         else:
-            text = f"agora 任务 {tid} 被 blocked（board 口径）"
-        self._comment_once(
-            iid, tid,
-            text + "，需要人工处理；不自动重派。"
-            "\n处置：评论『重试』重派，或『取消任务』归档。",
-            mark="blocked")
+            text = (f"⚠️ 任务 {tid} 停下来了，需要你处理。"
+                    "\n下一步：评论「重试」让我重新开始；或评论「取消任务」"
+                    "结束这个任务。")
+        self._comment_once(iid, tid, text, mark="blocked")
         self._stall_row_prune(tid)
         self._stuck_row_prune(tid)  # ag-791c36：死等行随 blocked 出账
         self._reverify_row_prune(tid)  # ag-52d0d3：自愈计数随 blocked 出账
@@ -1150,8 +1153,8 @@ class AgoraMonitor:
         self._sync_agora_status(iid, "cancelled")
         self._comment_once(
             iid, tid,
-            f"agora 任务 {tid} 已按面板「取消任务」指令取消；issue 待人工"
-            "跟进。",
+            f"🛑 已按你面板上的「取消任务」操作取消任务 {tid}。这个 issue "
+            "接下来需要你自己跟进。",
             mark="cancelled")
 
     def _report_comment(self, iid, tid, commit):
@@ -1163,15 +1166,18 @@ class AgoraMonitor:
         report = entry.get("note")
         hint = ""
         if isinstance(commit, str) and commit:
-            hint = f"（commit {commit[:12]}）"
+            hint = f"（提交 {commit[:12]}）"
         if report:
-            text = (f"agora 任务 {tid} 已交付{hint}，worker 最终汇报："
-                    f"\n\n{report}")
+            # worker 报告原文逐字保留（含末行「坑位：」行，Router 下轮
+            # 依赖）；折叠块只加包裹不改内容
+            text = (f"✅ 任务完成，改动已推送{hint}。不用你再操作。"
+                    "\n\n<details><summary>展开查看：执行 AI 的完整汇报"
+                    f"（技术细节）</summary>\n\n{report}\n\n</details>")
         else:
             self._journal(f"agora-monitor: issue#{iid} task {tid} report "
                           "missing after delivery; posting factual note only")
-            text = (f"agora 任务 {tid} 已交付{hint}，worker 未提供结构化"
-                    "汇报（可另发「重发汇报」索取）。")
+            text = (f"✅ 任务完成，改动已推送{hint}。完整汇报没生成，"
+                    "可回复「重发汇报」让我补一份。")
         self._comment_once(iid, tid, text)
 
     def _comment_once(self, iid, tid, text, mark="final"):
@@ -1603,7 +1609,10 @@ class AgoraMonitor:
         elif kind == "question":
             self._surface_worker_question(iid, tid, body)
         elif kind == "answer":
-            self._comment(iid, f"worker 答复（任务 {tid}）：\n{body}")
+            self._comment(iid, f"💬 执行 AI 的回复（任务 {tid}）：\n"
+                                f"{_comment_safe_body(body)}\n"
+                                "下一步：直接在本 issue 回评即可继续对话"
+                                "（评论会送到执行 AI）。")
         elif kind == "result":
             self._handle_result_mail(iid, tid, body)
         else:
@@ -1685,7 +1694,7 @@ class AgoraMonitor:
             if now - last < _NOTE_MIRROR_MIN_S:
                 return None
             self._note_mirror_last[int(iid)] = now
-        return (f"worker 进度（agora 任务 {tid}）："
+        return (f"🔧 执行 AI 汇报进度（任务 {tid}，无需你操作）：\n"
                 + _comment_safe_body(body))
 
     def _surface_worker_question(self, iid, tid, body):
@@ -1715,10 +1724,9 @@ class AgoraMonitor:
                             f"question ledger write failed: {exc}") from exc
         self._comment(
             iid,
-            f"worker 提问（agora 任务 {tid}）：\n\n"
+            f"❓ 执行 AI 有问题要问你（任务 {tid}）：\n\n"
             f"{_comment_safe_body(body)}\n\n"
-            "在本 issue 回评即可答复（评论直达 worker）；已记入账本"
-            "（agora_question）待人工跟进。")
+            "下一步：在本 issue 回评即可答复（评论会送到执行 AI）。")
 
     def _handle_result_mail(self, iid, tid, body):
         """生命周期迁移回传（agorad notify_transition：终态与 blocked 实时

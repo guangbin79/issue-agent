@@ -355,7 +355,7 @@ def test_idempotent_same_value_skips_root_call(tmp_path):
     ex.handle(IID, 555)
 
     assert agora.root_updates == [], "已同值不再打 root 面"
-    assert "幂等" in replies[-1][1], replies
+    assert "无需重复执行" in replies[-1][1], replies
     assert rulings_of(state_path)[RID]["consumed"] is True
 
 
@@ -370,7 +370,7 @@ def test_execution_failure_escalates_no_auto_retry(tmp_path):
     ex.handle(IID, 555)
 
     assert len(agora.root_updates) == 1, "恰尝试一次"
-    assert "转人工" in replies[-1][1], replies
+    assert "重试" in replies[-1][1], replies
     assert rulings_of(state_path)[RID].get("consumed") is not True
 
     agora.error = None  # 人工重发批准评论（新评论 id）＝重试通道

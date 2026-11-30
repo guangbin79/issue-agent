@@ -111,19 +111,24 @@ _TRUNCATED_MARK = "\n…[内容过长，已截断]"
 _REQUEUE = "__requeue__"
 
 RETRY_MESSAGE = "(系统重试) 请继续处理本 issue 的未尽事项。"
-UNPAUSE_NOTE = "收到「恢复」，本 issue 的自动化处理已恢复。"
-SESSION_INVALID_NOTE = "原会话已失效，已自动开启新会话继续处理。"
-REVIEW_FAILED_NOTE = "评审未完成（超时/崩溃），修复已推送，建议人工复查。"
-REPOST_NOT_FOUND_NOTE = ("「重发汇报」：本会话历史中未找到三段式汇报"
-                         "（根因/改动文件清单/验证方式），请人工核查。")
+UNPAUSE_NOTE = "✅ 收到「恢复」，这个 issue 已恢复自动处理。"
+SESSION_INVALID_NOTE = "⚠️ 原来的工作会话失效了，已自动开启新会话继续处理。"
+REVIEW_FAILED_NOTE = ("⚠️ 改动已推送，但推送后的自动检查没跑完（超时或"
+                      "崩溃）。下一步：建议你人工看一眼这次的改动。")
+REPOST_NOT_FOUND_NOTE = ("⚠️ 没找到可补发的汇报（当时没有留下完整汇报"
+                         "记录）。下一步：如需汇报，回复评论让 AI 重新"
+                         "处理一遍；或人工核对相关提交。")
 # ag-1c7315: panel disposal ack for 「重试」 — the human must see the new
 # round semantics (new worker/credentials, fail streak reset, env rebuilt
-# from the current remote tip) on the issue panel.
-REDISPATCH_NOTE = ("已按「重试」重派 agora 任务 {tid}：新 worker／新凭据、"
-                   "失败计数清零、环境按当前远端 tip 重建；后续评论将直达"
-                   "新 worker。worker 契约（F160）：里程碑 post(kind=note) "
-                   "一句话汇报；收到 nudge 后必须 post 自检结论（板面零活动"
-                   "会被判僵误重派），禁静默。")
+# from the current remote tip) on the issue panel. ag-c683cd: 人话首行＋
+# 技术细节收进 <details>（F160 契约句是 worker 进度可见性锚，测试依赖）。
+REDISPATCH_NOTE = ("✅ 已按「重试」重新开一轮：新 AI 正在处理任务 {tid}。"
+                   "不用你操作，后续进展会自动发到本 issue。\n\n"
+                   "<details><summary>展开查看：技术细节</summary>\n"
+                   "重派 agora 任务 {tid}：新 worker／新凭据、失败计数清零、"
+                   "环境按当前远端 tip 重建，后续评论直达新 worker。"
+                   "worker 契约（F160）：里程碑 post(kind=note) 一句话汇报；"
+                   "收到催办后必须回报自检结论。\n</details>")
 
 # task 8: prompt for the post-push review phase. The spawned headless child
 # runs the REAL /review-loop command (resolved via its own user-level
@@ -850,7 +855,8 @@ class Orchestrator:
         口径（paused 保持暂停，绝不静默恢复自动化）。"""
         report = self.agora_monitor.report_for(iid)
         text = report if report else \
-            f"issue#{iid} 尚无持久化的 agora worker 汇报，无法重发。"
+            (f"⚠️ 没找到可补发的汇报（issue#{iid} 还没有留下汇报记录）。"
+             "\n下一步：如需汇报，回复评论让 AI 重新处理一遍。")
         if not self._post_note(iid, text):
             return False  # 瞬断：沿用 legacy 降级口径（continue 回合）
         with self._ledger_lock:
@@ -982,8 +988,10 @@ class Orchestrator:
 
     def _close_push_note(self, iid, exc):
         try:
-            self._post_note(iid, f"issue#{iid} 关单补推 {gitop.fix_branch(iid)} "
-                                 f"失败，需要人工处理：{exc}")
+            self._post_note(iid, f"⚠️ issue#{iid} 已关单，但分支 "
+                                 f"{gitop.fix_branch(iid)} 还有提交没推上去"
+                                 f"（推送失败）。\n卡点：{exc}\n下一步：需要"
+                                 "你在后台把这个分支推上去。")
         except Exception as exc2:
             self._journal(f"warning: issue#{iid} close-push comment failed: {exc2!r}")
 
@@ -1026,7 +1034,7 @@ class Orchestrator:
             self._journal(f"turn: issue#{iid} start ({action}, session={session_id or 'new'})")
             # ack BEFORE the gates: humans get instant feedback even when the
             # turn is going to be deferred by a failed baseline fetch
-            if not self._post_note(iid, f"已接手 issue#{iid}"):
+            if not self._post_note(iid, f"🔧 已接手 issue#{iid}，开始处理。"):
                 self._defer(iid, session_id)
                 return
             self._heartbeat_register(iid)
@@ -1169,7 +1177,7 @@ class Orchestrator:
         """
         with self._iid_lock(iid), self._turn_slots:
             self._journal(f"turn: issue#{iid} start ({action}, agora)")
-            if not self._post_note(iid, f"已接手 issue#{iid}"):
+            if not self._post_note(iid, f"🔧 已接手 issue#{iid}，开始处理。"):
                 self._defer(iid, None)
                 return
             # 持续对话/建前门控（P1-6 单源判定）：注册表与账本 tid 统一
@@ -1370,8 +1378,9 @@ class Orchestrator:
                 # 绝不超额建单；评论已消费，重发「重试」即重试通道
                 self._journal(f"disposal: issue#{iid} 「重试」 deferred "
                               "(monitor at capacity)")
-                self._post_note(iid, "活动名额已满，本次「重试」未执行；"
-                                      "稍后重新评论「重试」即可。")
+                self._post_note(iid, "⚠️ 现在处理名额已满（同时在处理的任务"
+                                      "到了上限），本次「重试」没有执行。"
+                                      "下一步：稍后再发一条「重试」评论即可。")
                 return
             if action == "redispatch":
                 # ag-92fc36 三轮判例：重派路径曾零 fetch——env 按陈旧
@@ -1391,8 +1400,10 @@ class Orchestrator:
                     self._journal(
                         f"disposal: issue#{iid} 「重试」 aborted "
                         f"(baseline sync failed): {exc}")
-                    self._post_note(iid, "基线同步失败，本次「重试」未执行；"
-                                          "稍后重新评论「重试」即可。")
+                    self._post_note(iid, "⚠️ 代码基线同步失败（没拉到最新"
+                                          "代码），本次「重试」没有执行。"
+                                          "下一步：稍后再发一条「重试」"
+                                          "评论即可。")
                     return
             try:
                 if action == "redispatch":
@@ -1405,8 +1416,9 @@ class Orchestrator:
                     self.agora_monitor.release(iid)  # 归还 reserve 占位（未转正）
                 self._journal(f"disposal: issue#{iid} 「{verb}」 for {tid} "
                               f"failed: {exc}")
-                self._post_note(iid, f"「{verb}」执行失败（任务 {tid}）："
-                                      f"{exc}")
+                self._post_note(iid, f"⚠️ 「{verb}」没有执行成功（任务 "
+                                      f"{tid}）。\n卡点：{exc}\n下一步：稍后"
+                                      f"重新评论「{verb}」即可重试。")
                 return
             if action == "redispatch":
                 if self.agora_monitor is not None:
@@ -1931,11 +1943,14 @@ class Orchestrator:
                     f"review: issue#{iid} no new commits after review; push skipped")
         except gitop.PushFailed as exc:
             self._blocked(iid, fix_session_id,
-                          f"评审后推送 issue/{iid}-fix 失败，需要人工处理：{exc}")
+                          f"⚠️ issue#{iid} 检查后的改动推送失败，需要你处理。"
+                          f"\n卡点：{exc}\n下一步：请人工在后台推送 "
+                          f"issue/{iid}-fix 分支。")
             return False
         except gitop.GitopError as exc:
             self._blocked(iid, fix_session_id,
-                          f"评审后收尾失败，需要人工处理 issue#{iid}：{exc}")
+                          f"⚠️ issue#{iid} 检查阶段收尾失败，需要你处理。"
+                          f"\n卡点：{exc}\n下一步：请人工检查后台日志。")
             return False
         return True
 
@@ -2009,7 +2024,8 @@ class Orchestrator:
             state.save_state(self.state_path, ledger)
         if deferred == "blocked":
             self._journal(f"defer: issue#{iid} hit the retry limit ({count}), blocked")
-            self._post_note(iid, f"issue#{iid} 已连续 {count} 次重试失败，暂停自动处理，请人工介入。")
+            self._post_note(iid, f"⚠️ issue#{iid} 已连续 {count} 次重试失败，"
+                                  "我先暂停自动处理。下一步：需要你人工介入。")
         else:
             self._journal(f"defer: issue#{iid} -> defer ({count}/{self.defer_limit})")
 
@@ -2289,11 +2305,15 @@ class Orchestrator:
                     try:
                         self.api.post_note(self.project, iid,
                                            self.api.build_note_body(
-                                               f"欠账巡检：issue#{iid} 推送卡死"
-                                               f"求助——分支 issue/{iid}-fix 与"
-                                               "远端分叉（变基丢失远端已推提交），"
-                                               "daemon 已停止自动重推，请在回合内 "
-                                               "rebase 到 origin tip 后普通推送。"))
+                                                f"⚠️ issue#{iid} 的修复分支"
+                                                "推送一直失败，我停止了自动"
+                                                "重推。\n卡点：分支 issue/"
+                                                f"{iid}-fix 与远端分叉（分支"
+                                                "历史被改写，远端已有不同的"
+                                                "提交）。\n下一步：请人工在"
+                                                "本地把分支变基到远端最新"
+                                                "（rebase 到 origin tip）后"
+                                                "重新推送。"))
                         unsafe = True
                         self._journal(f"sweep: issue#{iid} help note posted; "
                                       f"auto-repush stopped for tip {sha[:12]}")
@@ -2312,9 +2332,10 @@ class Orchestrator:
         flushed = False
         if pending:
             if changed_origin:
-                head = f"欠账巡检：补推 issue#{iid} {count} 提交＋原 reply 正文："
+                head = (f"🔧 issue#{iid} 之前有 {count} 个提交没推上去，"
+                        "现在补推了。原回复正文：")
             else:
-                head = f"欠账巡检：补发 issue#{iid} 欠账留言："
+                head = f"🔧 issue#{iid} 之前有条留言没发出去，现在补发："
             # 直连 api.post_note 而非 _post_note：auth 死道时 _post_note 会
             # 返回 True（为回合主路径不脱轨），这里照单全收会把永远发不出去
             # 的欠账静默清掉——sweep 的账只有真的落到 issue 上才清
@@ -2331,7 +2352,8 @@ class Orchestrator:
                 self._journal(f"CRITICAL: sweep: issue#{iid} comment channel "
                               f"unavailable, debt kept: {exc}")
         elif changed_origin:
-            self._post_note(iid, f"欠账巡检：补推 issue#{iid} {count} 提交。")
+            self._post_note(iid, f"🔧 issue#{iid} 之前有 {count} 个提交没推"
+                                 "上去，现在补推了。")
         # 已投递欠账的清账与 push 成败无关：push 失败只挡 swept_shas 记账，
         # 不得挡 pending 清账——否则已落到 issue 的留言每轮原样重发（#119/#264）
         if flushed or push_ok or unsafe:
@@ -2873,19 +2895,21 @@ class Orchestrator:
                     self._journal(f"reconcile: issue#{iid} delayed re-push found "
                                   "no new commits; mark cleared")
         except gitop.PushFailed as exc:
-            self._blocked(iid, None, f"评审异常后延迟补推 issue/{iid}-fix 失败，"
-                                     f"需要人工处理：{exc}")
+            self._blocked(iid, None, f"⚠️ issue#{iid}：检查阶段晚到的提交"
+                                     f"补推失败（issue/{iid}-fix 没推上去）。"
+                                     f"\n卡点：{exc}\n下一步：请人工在后台"
+                                     "推送该分支。")
         except gitop.GitopError as exc:
-            self._blocked(iid, None, f"评审异常后延迟补推收尾失败，"
-                                     f"需要人工处理 issue#{iid}：{exc}")
+            self._blocked(iid, None, f"⚠️ issue#{iid}：检查阶段晚到提交的"
+                                     f"补推收尾失败。\n卡点：{exc}\n下一步："
+                                     "请人工处理这个 issue。")
         # outside the gitop-only try (mirrors _run_review_phase): an api
         # failure must never abort the remaining reconcile work
         if pushed:
             self._journal(f"reconcile: issue#{iid} 评审异常后延迟补推 "
                           f"{gitop.fix_branch(iid)}")
-            self._post_note(iid, f"issue#{iid} 评审异常后延迟补推 "
-                                 f"{gitop.fix_branch(iid)}"
-                                 "（评审会话晚到提交已推送）。")
+            self._post_note(iid, f"🔧 issue#{iid}：检查阶段有晚到的提交，"
+                                 f"已补推到 {gitop.fix_branch(iid)}。")
 
     def _since_iso_load(self):
         """B4: steady-state pull window = stored moment − OVERLAP, ISO8601

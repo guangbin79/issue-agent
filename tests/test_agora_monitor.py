@@ -1108,7 +1108,7 @@ def test_delivered_report_comment_preserves_pitfalls_line(
     report_file_seen = []
 
     def hook(iid, text):
-        if "已交付" not in text:
+        if "任务完成" not in text:
             return
         report_file_seen.append(
             report in json.loads(
@@ -1129,7 +1129,7 @@ def test_delivered_report_comment_preserves_pitfalls_line(
     # 镜像评论属进度面，不在此列）
     monitor.register(7, TID)
     monitor.poll_once()
-    assert len([t for _, t in face.posts if "已交付" in t]) == 1
+    assert len([t for _, t in face.posts if "任务完成" in t]) == 1
 
 
 def test_missing_report_posts_factual_comment_only(tmp_path, monkeypatch):
@@ -1145,8 +1145,8 @@ def test_missing_report_posts_factual_comment_only(tmp_path, monkeypatch):
     assert client.deliver_calls[0]["outcome"] == "delivered"
     assert len(face.posts) == 1
     text = face.posts[0][1]
-    assert TID in text and hex40("a")[:12] in text
-    assert "未提供结构化汇报" in text
+    assert hex40("a")[:12] in text
+    assert "完整汇报没生成" in text
     assert "坑位" not in text, "缺报告不得虚构内容"
     assert any("report" in m and ("missing" in m or "缺失" in m)
                for m in journal), journal
@@ -1447,7 +1447,7 @@ def test_ack_rejected_board_delivered_still_posts_report(
     assert entry(state_path)["delivery_commit"] == commit
     assert monitor.tasks() == []
     assert len(face.posts) == 1, "对账确认交付后必须回评报告"
-    assert TID in face.posts[0][1]
+    assert "任务完成" in face.posts[0][1]
     # 重放（重启后误登记）不得重复回评
     monitor.register(7, TID)
     client.deliver = original_deliver
@@ -1550,7 +1550,7 @@ def test_note_mirrored_to_issue_comment_with_frequency_cap(
 
     monitor.poll_once()
 
-    mirrors = [t for _, t in face.posts if "worker 进度" in t]
+    mirrors = [t for _, t in face.posts if "执行 AI 汇报进度" in t]
     assert len(mirrors) == 1 and "开工：先摸现状" in mirrors[0], face.posts
     reports = json.loads(
         Path(reports_path_of(state_path)).read_text(
@@ -1563,7 +1563,7 @@ def test_note_mirrored_to_issue_comment_with_frequency_cap(
         time.monotonic() - agora_monitor._NOTE_MIRROR_MIN_S - 1)  # 窗口已过
     monitor.poll_once()
 
-    mirrors = [t for _, t in face.posts if "worker 进度" in t]
+    mirrors = [t for _, t in face.posts if "执行 AI 汇报进度" in t]
     assert len(mirrors) == 2 and "收尾：进入评审" in mirrors[1], face.posts
 
 
@@ -1670,7 +1670,7 @@ def test_stale_note_replay_is_not_mirrored(tmp_path, monkeypatch):
     monitor, state_path, journal, face = conversation_monitor(
         tmp_path, monkeypatch, client)
     monitor.poll_once()
-    assert len([t for _, t in face.posts if "worker 进度" in t]) == 1
+    assert len([t for _, t in face.posts if "执行 AI 汇报进度" in t]) == 1
 
     monitor._note_mirror_last[7] = 0  # 频率门敞开：重放也不得镜像
     client.mail = []
@@ -1679,7 +1679,7 @@ def test_stale_note_replay_is_not_mirrored(tmp_path, monkeypatch):
         encoding="utf-8")
     monitor.poll_once()
 
-    mirrors = [t for _, t in face.posts if "worker 进度" in t]
+    mirrors = [t for _, t in face.posts if "执行 AI 汇报进度" in t]
     assert len(mirrors) == 1, "同 mid 重放零镜像"
 
 
@@ -2053,7 +2053,7 @@ def test_stall_ladder_nudges_twice_redispatches_once_then_blocks(
     monitor.poll_once()  # 重派后仍零活动 → blocked＋面板提示＋释放
     assert monitor.tasks() == [], "终档释放名额"
     assert len(face.posts) == 1
-    assert "人工" in face.posts[0][1], "面板必须给人处置提示"
+    assert "下一步" in face.posts[0][1], "面板必须给人处置提示"
 
     monitor.poll_once()  # 终档后不再升级
     assert client.dispatch_calls == [TID], "重派全程恰一次"

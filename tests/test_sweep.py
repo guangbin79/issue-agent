@@ -245,7 +245,7 @@ class TestPayoff:
         h.sweep()
         assert h.pushes == [7]
         posted = h.api.posts[0][1]
-        assert "补推 issue#7 2 提交" in posted
+        assert "之前有 2 个提交没推上去" in posted
         store = h.store()
         assert store["swept_shas"] == {"7": SHA_A}
         assert store["pending_notes"] == {}
@@ -297,7 +297,7 @@ class TestPayoff:
         assert h.pushes == []
         assert len(h.api.posts) == 1
         body = h.api.posts[0][1]
-        assert "补发 issue#7 欠账留言" in body and "被丢弃的老回复" in body
+        assert "现在补发" in body and "被丢弃的老回复" in body
         store = h.store()
         assert store["pending_notes"] == {}, "成功才清账"
         assert store["swept_shas"] == {"7": SHA_A}
@@ -322,7 +322,8 @@ class TestPayoff:
         h.sweep()
         assert h.pushes == [7]
         body = h.api.posts[0][1]
-        assert "补推 issue#7 3 提交＋原 reply 正文" in body
+        assert "之前有 3 个提交没推上去" in body \
+            and "原回复正文" in body
         assert "原 reply 正文" in body
         assert h.store()["pending_notes"] == {}
 

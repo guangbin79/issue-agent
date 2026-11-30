@@ -2040,7 +2040,7 @@ def test_review_timeout_is_non_blocking_issue_still_finalizes(harness):
     assert wait_until(lambda: harness.entry(44)["status"] == "active"), \
         harness.journal_msgs
 
-    failed = [b for _, b in harness.api.posts if "评审未完成" in b]
+    failed = [b for _, b in harness.api.posts if "自动检查" in b]
     assert len(failed) == 1, f"exactly one review-failure comment: {harness.api.posts}"
     assert "已推送" in failed[0] and "人工" in failed[0]
     assert not any("评审总结" in b for _, b in harness.api.posts), "no summary on failure"
@@ -2499,7 +2499,7 @@ def test_review_crash_sets_push_pending_flag(harness):
     flag = harness.entry(61)["review_push_pending_at"]
     assert flag, "the crash path must arm the delayed re-push"
     datetime.fromisoformat(flag)  # ISO8601
-    failed = [b for _, b in harness.api.posts if "评审未完成" in b]
+    failed = [b for _, b in harness.api.posts if "自动检查" in b]
     assert len(failed) == 1, "journal/comment behavior unchanged"
 
 
@@ -2532,7 +2532,7 @@ def test_delayed_push_after_grace_pushes_once_and_clears(harness):
     assert harness.gitop.push_calls == [64], "exactly one delayed push"
     assert not harness.entry(64)["review_push_pending_at"]
     assert harness.journal("延迟补推"), harness.journal_msgs
-    assert any("延迟补推" in b for _, b in harness.api.posts), harness.api.posts
+    assert any("补推" in b for _, b in harness.api.posts), harness.api.posts
 
 
 def test_delayed_push_after_grace_without_commits_clears_only(harness):
@@ -2543,7 +2543,7 @@ def test_delayed_push_after_grace_without_commits_clears_only(harness):
     harness.orch.reconcile()
     assert harness.gitop.push_calls == []
     assert not harness.entry(65)["review_push_pending_at"]
-    assert not any("延迟补推" in b for _, b in harness.api.posts)
+    assert not any("补推" in b for _, b in harness.api.posts)
 
 
 def test_delayed_push_failure_blocks_once_and_clears(harness):
@@ -4454,7 +4454,7 @@ def test_disposal_command_failure_posts_fact_note(tmp_path, monkeypatch):
         h.listener.queue.put(
             comment_event(iid=7, body="重试", comment_id=102))
         assert wait_until(
-            lambda: any("执行失败" in text for _, text in h.api.posts)), \
+            lambda: any("没有执行成功" in text for _, text in h.api.posts)), \
             h.journal_msgs
         assert monitor.redispatches == [] and monitor.registered == [], \
             "失败不得重新登记"
