@@ -4677,6 +4677,27 @@ def test_rotation_inert_without_worker_providers(tmp_path, monkeypatch):
         h.orch.stop()
 
 
+def test_route_filters_available_models_to_worker_providers(
+        tmp_path, monkeypatch):
+    """⑤ 过滤：worker_providers 非空 → Router decide 的 available_models
+    只留 providerID ∈ worker_providers 的条目（kimi 等非通道 provider
+    不得被 Router 选中）；过滤后空表是合法安全态，不特判。"""
+    client = FakeAgoraClient()
+    client.doctor_result = {"models": ["zai/glm-5.3",
+                                       "kimi-code-plan-cn/k3.1-pro",
+                                       "p1/m1"]}
+    router_ = FakeRouter(agora_decision(model="p1/m1"))
+    h = agora_harness(tmp_path, monkeypatch, client=client, router_=router_,
+                      worker_providers=("p1",))
+    try:
+        h.listener.queue.put(issue_open_event(iid=7))
+        assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
+        assert router_.calls[0]["available_models"] == ["p1/m1"], \
+            "Router 只见 worker_providers 内 provider 的模型"
+    finally:
+        h.orch.stop()
+
+
 def test_review_turn_model_unit(tmp_path, monkeypatch):
     """④ review_turn_model 单元：双键齐备 → iid 取模粘性（modelID 取
     review_model "/" 后段）；任一键缺席 → None（评审 argv 逐字历史）。"""

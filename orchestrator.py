@@ -1698,6 +1698,12 @@ class Orchestrator:
             try:
                 available_models = router.available_models_from_doctor(
                     self.agora_client.doctor())
+                if self.worker_providers:
+                    # ag-387bf2：kimi 等非通道 provider 不给 Router——
+                    # 过滤后空表是合法安全态（dispatch 决策被拒 → defer）。
+                    providers = set(self.worker_providers)
+                    available_models = [m for m in available_models
+                                        if m.split("/", 1)[0] in providers]
                 decision = self.router.decide(
                     iid=iid, event=event or {"kind": "requeue-retry"},
                     issue_context={"title": issue_ctx_title, "body": message},
