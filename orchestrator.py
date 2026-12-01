@@ -39,6 +39,7 @@ The listener is injected (anything with .queue/.start()/.stop()) because
 http.py must be loaded under its importlib alias by the daemon.
 """
 
+import dataclasses
 import json
 import os
 import queue as _queue
@@ -245,6 +246,8 @@ class Orchestrator:
                  machine_id: str = "",
                  approvers: tuple = (),
                  commanders: tuple = (),
+                 worker_providers: tuple = (),
+                 review_model: str = "",
                  gitea_user: str = "",
                  teardown: Optional[Callable[[], None]] = None,
                  agora_client=None,
@@ -282,6 +285,10 @@ class Orchestrator:
         # 一律拒发命令）——随每一次 fsm.decide 注入。
         self._commanders = tuple(c for c in (commanders or ()) if c)
         self._gitea_user = gitea_user or ""
+        # ag-f5cf97：LLM 通道粘性轮换（dispatch 决策与评审会话共用）；
+        # 空表/空串＝特性关，零行为变化。
+        self.worker_providers = tuple(worker_providers or ())
+        self.review_model = review_model or ""
         self.service_name = service_name
         self.verify_command = verify_command or DEFAULT_VERIFY_COMMAND
         self.reconcile_interval = reconcile_interval
@@ -1635,6 +1642,24 @@ class Orchestrator:
                       "(blocked/delivery failed); new round may start")
         return False
 
+    def _rotated_decision(self, iid, decision, available_models):
+        """ag-f5cf97 通道粘性轮换：providerID 按 iid % len(worker_providers)
+        轮换（gpt-load 四通道分摊配额），modelID 保留 Router 档位选择。
+        空表或 decision.model 无 "/" → 原样返回；rotated 不在 doctor
+        models（通道注册缺位/拼写）→ journal warning 并回落 Router 原选择
+        ——失败方向＝安全方向（不派工到不存在的模型）。"""
+        providers = self.worker_providers
+        if not providers or "/" not in decision.model:
+            return decision
+        rotated = (f"{providers[iid % len(providers)]}/"
+                   f"{decision.model.split('/', 1)[1]}")
+        if rotated not in available_models:
+            self._journal(
+                f"warning: issue#{iid} rotated model {rotated} not in doctor "
+                f"models, keeping router choice {decision.model}")
+            return decision
+        return dataclasses.replace(decision, model=rotated)
+
     def _agora_route(self, iid, *, event, message):
         """账本锁临界区内的 Router 决策与 goal/model 持久化（T2 共享 RLock
         可重入，persist 嵌套获取不自锁）。
@@ -1669,11 +1694,12 @@ class Orchestrator:
             if isinstance(event, dict) and isinstance(event.get("issue"), dict):
                 issue_ctx_title = event["issue"].get("title") or ""
             try:
+                available_models = router.available_models_from_doctor(
+                    self.agora_client.doctor())
                 decision = self.router.decide(
                     iid=iid, event=event or {"kind": "requeue-retry"},
                     issue_context={"title": issue_ctx_title, "body": message},
-                    available_models=router.available_models_from_doctor(
-                        self.agora_client.doctor()))
+                    available_models=available_models)
             except (AgoraUnavailable, AgoraProtocolError) as exc:
                 # 协议错乱（200 非 JSON）与不可达同处置：保留待派发重试，
                 # 不降级 legacy（评审环 F2——顶层兜底会让 issue 静默挂 claim
@@ -1703,6 +1729,10 @@ class Orchestrator:
             if decision.action == "dispatch":
                 # 首次 create 前持久化 goal/model/deliverable＋建单意图
                 # （§8.1/§9.6）。deliverable 入 payload：恢复必须逐键同构。
+                # ag-f5cf97：持久化前先过通道粘性轮换——中断恢复复用路径
+                # （§8.1 持久化 goal/model 重建）天然拿到改写后模型。
+                decision = self._rotated_decision(iid, decision,
+                                                  available_models)
                 entry["router_goal"] = decision.goal
                 entry["router_model"] = decision.model
                 entry["router_deliverable"] = decision.deliverable_hint
@@ -1884,6 +1914,15 @@ class Orchestrator:
                 self._blocked(iid, session_id, f"opencode 连续崩溃，需要人工介入：{exc}")
                 return None
 
+    def review_turn_model(self, iid):
+        """ag-f5cf97：评审会话的粘性通道模型（providerID 按 iid 取模轮换，
+        modelID 取 review_model "/" 后段）；worker_providers 与 review_model
+        任一缺席 → None——new_session_publishing_sid 的 argv 保持逐字历史。"""
+        if not self.worker_providers or not self.review_model:
+            return None
+        return (f"{self.worker_providers[iid % len(self.worker_providers)]}/"
+                f"{self.review_model.split('/', 1)[-1]}")
+
     def _run_review_phase(self, iid, title, fix_session_id):
         """Task 8: deterministic post-push review of bot fix commits.
 
@@ -1915,7 +1954,8 @@ class Orchestrator:
             review = runner.new_session_publishing_sid(
                 self.repo_path, f"review#{iid}: {title}"[:40], prompt,
                 self.review_timeout, sid_path,
-                on_event=self._heartbeat_events(iid), cred_prefix=cred_prefix)
+                on_event=self._heartbeat_events(iid), cred_prefix=cred_prefix,
+                model=self.review_turn_model(iid))
         except (runner.TurnTimeout, runner.TurnCrash, runner.SessionInvalid) as exc:
             self._journal(f"review: issue#{iid} 未完成 ({type(exc).__name__}): {exc}")
             self._post_note(iid, REVIEW_FAILED_NOTE)

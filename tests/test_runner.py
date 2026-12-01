@@ -545,6 +545,23 @@ class TestNewSessionPublishingSid:
         assert seen == [["opencode", "run", "--format", "json",
                          "--title", "review#9: 标题", "正文"]]
 
+    def test_model_forwarded_inserts_flag_pair(self, tmp_path):
+        """ag-f5cf97：model 非空 → argv 在 --format json 后插 --model 对
+        （评审会话通道粘性透传）；缺省 None 保持历史 argv（上面
+        test_argv_matches_new_session 已锚定）。"""
+        seen = []
+        base = python3_popen(_EMIT_TWO_LINES)
+
+        def recording_popen(argv, **kwargs):
+            seen.append(list(argv))
+            return base(argv, **kwargs)
+
+        runner.new_session_publishing_sid(
+            "/tmp", "review#8: 标题", "正文", 30, str(tmp_path / "sid.txt"),
+            popen=recording_popen, model="p2/gpt-4.1")
+        assert seen == [["opencode", "run", "--format", "json", "--model",
+                         "p2/gpt-4.1", "--title", "review#8: 标题", "正文"]]
+
     def test_timeout_publishes_sid_then_raises_turn_timeout(self, tmp_path):
         sid_path = tmp_path / "session-id.txt"
         slow = (

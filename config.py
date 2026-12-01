@@ -88,6 +88,13 @@ class Config:
     # 冲突/重派/取消任务）——issue 提出人之外的追加授权面；缺省空表
     # （bot 自身 gitea_user 由 fsm 闸一律拒绝，不入缺省）
     commanders: tuple = ()
+    # ag-f5cf97：LLM 通道粘性轮换——providerID 列表（gpt-load 四通道），
+    # dispatch 决策按 iid % len 粘性换通道；空表＝特性关。增删通道＝
+    # opencode.json 注册 + 本列表加/删一项 + restart，零代码改动。
+    worker_providers: tuple = ()
+    # ag-f5cf97：评审会话档位模型（providerID/modelID）——轮换只换
+    # provider，modelID 取此值 "/" 后段；空＝评审会话 argv 保持历史。
+    review_model: str = ""
 
     @property
     def note_marker(self) -> str:
@@ -171,6 +178,13 @@ def load_config(path: "str | Path | None" = None) -> Config:
         raise ConfigError(
             "config field commanders must be a list of login names, "
             f"got {type(raw['commanders']).__name__}")
+    if raw.get("worker_providers") is not None \
+            and not isinstance(raw["worker_providers"], (list, tuple)):
+        # 同 approvers 纪律（ag-f5cf97）：裸字符串按字符拆成单字符通道
+        # （单字符 provider 即误派工）——入口拒绝，点名字段
+        raise ConfigError(
+            "config field worker_providers must be a list of provider IDs, "
+            f"got {type(raw['worker_providers']).__name__}")
     cfg = Config(
         api_base=str(raw["api_base"]).rstrip("/"),
         pat=str(raw["pat"]),
@@ -227,6 +241,9 @@ def load_config(path: "str | Path | None" = None) -> Config:
         # ag-464a1b：缺省空表（不回落 gitea_user——bot 自身由闸一律拒绝）
         commanders=tuple(str(c) for c in raw.get("commanders", ()) or ()
                          if str(c)),
+        worker_providers=tuple(str(p) for p in
+                               raw.get("worker_providers", ()) or () if str(p)),
+        review_model=str(raw.get("review_model", "") or ""),
     )
     # Canonical-path pin: after all parsing so every pre-existing error
     # contract (missing fields, bad numerics) fires unchanged. Both sides

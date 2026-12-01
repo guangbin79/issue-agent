@@ -412,17 +412,22 @@ def _turn_streaming(argv, cwd, timeout_s, sid_path, popen, session_targeted,
 
 def new_session_publishing_sid(cwd, title, message, timeout_s, sid_path,
                                popen=subprocess.Popen, on_event=None,
-                               cred_prefix=None):
+                               cred_prefix=None, model=None):
     """new_session, streaming: same argv and exception semantics, but the
     session ID is atomically published to *sid_path* the moment it first
     appears on stdout — so a waiting reviewer can learn its own session ID
     seconds into a multi-hour turn instead of only after it ends. on_event
     (heartbeat) additionally sees every complete NDJSON line mid-flight.
-    cred_prefix (agora 发牌), non-empty: prepended to *message*."""
+    cred_prefix (agora 发牌), non-empty: prepended to *message*.
+    model (ag-f5cf97 通道粘性), non-empty: adds --model <model>; absent
+    keeps the argv byte-identical to the historical form."""
     message = _with_cred_prefix(message, cred_prefix)
+    argv = ["opencode", "run", "--format", "json"]
+    if model:
+        argv += ["--model", model]
+    argv += ["--title", title, message]
     return _turn_streaming(
-        ["opencode", "run", "--format", "json", "--title", title, message],
-        cwd, timeout_s, sid_path, popen, session_targeted=False,
+        argv, cwd, timeout_s, sid_path, popen, session_targeted=False,
         on_event=on_event)
 
 def continue_session(cwd, session_id, message, timeout_s=DEFAULT_TIMEOUT_S, run=subprocess.run,

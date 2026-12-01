@@ -219,7 +219,7 @@ class FakeRunner:
         self.export_calls.append({"session_id": session_id, "cwd": cwd})
         return self.export_result
     def fake_new_sid(self, cwd, title, message, timeout_s=None, sid_path=None, popen=None,
-                     on_event=None, cred_prefix=None):
+                     on_event=None, cred_prefix=None, model=None):
         """Seam for runner.new_session_publishing_sid (the review phase):
         records the call — including sid_path and whether its parent dir
         already existed AT CALL TIME (proves makedirs runs before the runner)
@@ -227,6 +227,7 @@ class FakeRunner:
         call = {"cwd": cwd, "title": title, "message": message,
                 "timeout_s": timeout_s, "sid_path": sid_path,
                 "on_event": on_event, "cred_prefix": cred_prefix,
+                "model": model,
                 "sid_dir_existed": bool(sid_path)
                 and os.path.isdir(os.path.dirname(sid_path))}
         self.new_calls.append(call)
@@ -4610,5 +4611,100 @@ def test_disposal_gate_ignores_when_board_not_blocked(
                 h.journal_msgs
         assert client.dispatch_calls == [] and client.cancel_calls == []
         assert client.posts == [] and h.api.posts == [], "忽略即零评论零动作"
+    finally:
+        h.orch.stop()
+
+
+# --- ag-f5cf97：LLM 通道粘性轮换（worker_providers / review_model） ----------
+
+
+def test_worker_provider_rotation_pins_dispatch_model(tmp_path, monkeypatch):
+    """① 轮换 happy path：dispatch 决策 providerID 按 iid % len(通道表)
+    粘性轮换，modelID 保留 Router 档位选择；持久化 router_model 落改写后
+    值（中断恢复复用路径天然拿到同一通道）。"""
+    client = FakeAgoraClient()
+    client.doctor_result = {"models": ["p1/m1", "p1/m2", "p2/m1", "p2/m2",
+                                       "p3/m1", "p3/m2", "p4/m1", "p4/m2",
+                                       "strong/m1", "strong/m2"]}
+    router_ = FakeRouter(agora_decision(model="strong/m2"))
+    h = agora_harness(tmp_path, monkeypatch, client=client, router_=router_,
+                      worker_providers=("p1", "p2", "p3", "p4"))
+    try:
+        h.listener.queue.put(issue_open_event(iid=7))  # 7 % 4 = 3 → p4
+        assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
+        assert client.create_calls[0]["model"] == "p4/m2", \
+            "provider 轮换到 p4，modelID m2 保留 Router 档位"
+        assert h.entry(7)["router_model"] == "p4/m2", \
+            "持久化先过轮换：中断恢复复用改写后模型"
+    finally:
+        h.orch.stop()
+
+
+def test_rotation_falls_back_when_rotated_model_unknown(
+        tmp_path, monkeypatch):
+    """② 回落：rotated 不在 doctor models（通道注册缺位/拼写）→ journal
+    warning（含 rotated 与原 model）＋ Router 原选择原样建单——失败方向
+    ＝安全方向。"""
+    client = FakeAgoraClient()
+    client.doctor_result = {"models": ["strong/m1", "strong/m2"]}
+    router_ = FakeRouter(agora_decision(model="strong/m2"))
+    h = agora_harness(tmp_path, monkeypatch, client=client, router_=router_,
+                      worker_providers=("p1", "p2", "p3", "p4"))
+    try:
+        h.listener.queue.put(issue_open_event(iid=7))
+        assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
+        assert client.create_calls[0]["model"] == "strong/m2", \
+            "rotated 缺位 → 回落 Router 原选择"
+        assert h.entry(7)["router_model"] == "strong/m2"
+        assert any("warning" in m and "p4/m2" in m and "strong/m2" in m
+                   for m in h.journal_msgs), h.journal_msgs
+    finally:
+        h.orch.stop()
+
+
+def test_rotation_inert_without_worker_providers(tmp_path, monkeypatch):
+    """③ 缺省 inert：不传 worker_providers（特性关）→ Router 决策模型
+    逐字透传，零额外行为。"""
+    client = FakeAgoraClient()
+    router_ = FakeRouter(agora_decision(model="zai/glm-5.3"))
+    h = agora_harness(tmp_path, monkeypatch, client=client, router_=router_)
+    try:
+        h.listener.queue.put(issue_open_event(iid=7))
+        assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
+        assert client.create_calls[0]["model"] == "zai/glm-5.3"
+        assert h.entry(7)["router_model"] == "zai/glm-5.3"
+    finally:
+        h.orch.stop()
+
+
+def test_review_turn_model_unit(tmp_path, monkeypatch):
+    """④ review_turn_model 单元：双键齐备 → iid 取模粘性（modelID 取
+    review_model "/" 后段）；任一键缺席 → None（评审 argv 逐字历史）。"""
+    orch = Harness(tmp_path, monkeypatch, start=False).orch
+    assert orch.review_turn_model(8) is None, "双缺省：特性关"
+    orch.worker_providers = ("p1", "p2", "p3")
+    assert orch.review_turn_model(8) is None, "review_model 缺席 → None"
+    orch.review_model = "anywhere/gpt-4.1"
+    assert orch.review_turn_model(8) == "p3/gpt-4.1"  # 8 % 3 = 2
+    assert orch.review_turn_model(9) == "p1/gpt-4.1"  # 9 % 3 = 0
+    orch.worker_providers = ()
+    assert orch.review_turn_model(8) is None, "worker_providers 缺席 → None"
+
+
+def test_review_phase_session_gets_rotated_model(tmp_path, monkeypatch):
+    """⑤ 评审 seam：review# 会话经 new_session_publishing_sid 收到粘性
+    通道模型。走 legacy Harness——agora 模式 worker 自评审、
+    _run_review_phase 恒零调用（仓内现实，与设计文档措辞的差异）。"""
+    h = Harness(tmp_path, monkeypatch,
+                worker_providers=("p1", "p2"), review_model="anywhere/gpt-4.1")
+    try:
+        h.gitop.commits = True
+        h.listener.queue.put(issue_open_event(iid=8))  # 8 % 2 = 0 → p1
+        assert wait_until(lambda: h.entry(8)["status"] == "active"), \
+            h.journal_msgs
+        reviews = [c for c in h.runner.new_calls
+                   if c["title"].startswith("review#")]
+        assert len(reviews) == 1, h.runner.new_calls
+        assert reviews[0]["model"] == "p1/gpt-4.1"
     finally:
         h.orch.stop()

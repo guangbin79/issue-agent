@@ -358,3 +358,34 @@ def test_agora_poll_interval_must_be_at_least_one(tmp_path, bad):
     with pytest.raises(config.ConfigError) as excinfo:
         config.load_config(agora_config(tmp_path, agora_poll_interval=bad))
     assert "agora_poll_interval" in str(excinfo.value)
+
+
+# --- ag-f5cf97：LLM 通道粘性轮换（worker_providers / review_model） ----------
+
+
+def test_worker_providers_default_empty_and_parses(tmp_path):
+    """缺省空表＝特性关；列表按序解析为 tuple（通道粘性轮换的取模序列）。"""
+    cfg = config.load_config(write_config(tmp_path))
+    assert cfg.worker_providers == ()
+    cfg = config.load_config(write_config(
+        tmp_path, worker_providers=["p1", "p2", "p3", "p4"]))
+    assert cfg.worker_providers == ("p1", "p2", "p3", "p4")
+
+
+def test_worker_providers_bad_type_rejected_naming_field(tmp_path):
+    """同 approvers/commanders 纪律：裸字符串会按字符拆成单字符通道
+    （单字符 provider 即误派工），bool/标量迭代即 TypeError——入口拒绝
+    并点名字段。"""
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.load_config(write_config(tmp_path, worker_providers="p1"))
+    assert "worker_providers" in str(excinfo.value)
+
+
+def test_review_model_default_empty_and_parses(tmp_path):
+    """评审档位模型（providerID/modelID）：缺省空＝评审会话 argv 保持
+    历史；非空解析。"""
+    cfg = config.load_config(write_config(tmp_path))
+    assert cfg.review_model == ""
+    cfg = config.load_config(write_config(
+        tmp_path, review_model="zai-coding-plan/glm-5.3"))
+    assert cfg.review_model == "zai-coding-plan/glm-5.3"
