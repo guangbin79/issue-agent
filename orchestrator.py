@@ -286,8 +286,10 @@ class Orchestrator:
         self._commanders = tuple(c for c in (commanders or ()) if c)
         self._gitea_user = gitea_user or ""
         # ag-f5cf97：LLM 通道粘性轮换（dispatch 决策与评审会话共用）；
-        # 空表/空串＝特性关，零行为变化。
-        self.worker_providers = tuple(worker_providers or ())
+        # 空表/空串＝特性关，零行为变化。退化项（空串/空白）不入取模序列
+        # （终闸 B 册 S-1：防 ` /model` 形态直进 --model argv）。
+        self.worker_providers = tuple(p for p in (worker_providers or ())
+                                      if p and str(p).strip())
         self.review_model = review_model or ""
         self.service_name = service_name
         self.verify_command = verify_command or DEFAULT_VERIFY_COMMAND

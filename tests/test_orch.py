@@ -4691,6 +4691,16 @@ def test_review_turn_model_unit(tmp_path, monkeypatch):
     assert orch.review_turn_model(8) is None, "worker_providers 缺席 → None"
 
 
+def test_worker_providers_degenerate_entries_filtered(tmp_path, monkeypatch):
+    """终闸 B 册 S-1：空串/空白通道项不入取模序列（与 config 门、dispatch
+    侧 available_models 回落对齐）——防 ` /model` 形态直进 --model argv。"""
+    orch = Harness(tmp_path, monkeypatch, start=False,
+                   worker_providers=("", " ", "p2"),
+                   review_model="x/gpt").orch
+    assert orch.worker_providers == ("p2",)
+    assert orch.review_turn_model(0) == "p2/gpt"  # 0 % 1 = 0
+
+
 def test_review_phase_session_gets_rotated_model(tmp_path, monkeypatch):
     """⑤ 评审 seam：review# 会话经 new_session_publishing_sid 收到粘性
     通道模型。走 legacy Harness——agora 模式 worker 自评审、
