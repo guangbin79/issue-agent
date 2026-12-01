@@ -249,14 +249,21 @@ def test_list_issue_comments_since_forwarded_when_set():
     assert captured["base_params"] == {}
 
 
-def test_pagination_stops_at_hard_page_cap():
-    """R2: a stub that always returns a full page stops at MAX_PAGES and
-    raises ApiTransientError (defer-later), never a silent partial list."""
-    comments_path = f"{ISSUES_PATH}/42/comments"
-    full_page = [{"id": i, "body": "x", "user": {"login": "u"}}
-                 for i in range(api.PAGE_LIMIT)]
+def _advancing_full_page(rec):
+    """Hostile stub: full pages with ids advancing per page (真无界集合)."""
+    page = int(rec["query"].get("page", "1"))
+    return (200, [], [{"id": (page - 1) * api.PAGE_LIMIT + i,
+                       "body": "x", "user": {"login": "u"}}
+                      for i in range(api.PAGE_LIMIT)])
 
-    with fake_gitea({("GET", comments_path): lambda rec: (200, [], full_page)}) as server:
+
+def test_pagination_stops_at_hard_page_cap():
+    """R2: an advancing hostile stub (full pages, fresh ids per page) stops
+    at MAX_PAGES and raises ApiTransientError (defer-later), never a silent
+    partial list."""
+    comments_path = f"{ISSUES_PATH}/42/comments"
+
+    with fake_gitea({("GET", comments_path): _advancing_full_page}) as server:
         with pytest.raises(ApiTransientError):
             make_client(server).list_issue_comments(PROJ, 42)
     assert len(server.requests) == api.MAX_PAGES
@@ -266,14 +273,51 @@ def test_pagination_cap_signal_is_api_pagination_error():
     """ag-1b0e6f：超页上限爆炸＝可编程判别面 ApiPaginationError（仍系
     ApiTransientError 子类——既有 defer 映射不动，禁字符串匹配）。"""
     comments_path = f"{ISSUES_PATH}/42/comments"
-    full_page = [{"id": i, "body": "x", "user": {"login": "u"}}
-                 for i in range(api.PAGE_LIMIT)]
 
-    with fake_gitea({("GET", comments_path): lambda rec: (200, [], full_page)}) as server:
+    with fake_gitea({("GET", comments_path): _advancing_full_page}) as server:
         with pytest.raises(api.ApiPaginationError) as excinfo:
             make_client(server).list_issue_comments(PROJ, 42)
     assert isinstance(excinfo.value, ApiTransientError)
     assert len(server.requests) == api.MAX_PAGES
+
+
+def test_pagination_server_ignoring_paging_dedupes_and_closes():
+    """ag-9deeaa：自建 Gitea 无视 limit/page（任何 page 都回同一份全量）
+    ——良性非前进服务器，去重收口返回全部 63 条、恰好 2 次取数，
+    不烧 MAX_PAGES 把实例炸盲。"""
+    comments_path = f"{ISSUES_PATH}/42/comments"
+    full = [{"id": i, "body": "x", "user": {"login": "u"}} for i in range(63)]
+
+    with fake_gitea({("GET", comments_path): lambda rec: (200, [], full)}) as server:
+        comments = make_client(server).list_issue_comments(PROJ, 42)
+    assert [c["id"] for c in comments] == list(range(63))
+    assert len(server.requests) == 2
+
+
+def test_pagination_repeated_last_page_dedupes_and_closes():
+    """ag-9deeaa：吃 limit 但越界重复末页（页1=50 条、之后每页=同一份末页）
+    ——去重收口返回完整 100 条（id 序），不 raise。"""
+    comments_path = f"{ISSUES_PATH}/42/comments"
+    page1 = [{"id": i, "body": "x", "user": {"login": "u"}} for i in range(50)]
+    last = [{"id": 50 + i, "body": "x", "user": {"login": "u"}}
+            for i in range(api.PAGE_LIMIT)]
+
+    def route(rec):
+        return (200, [], page1 if int(rec["query"].get("page", "1")) == 1 else last)
+
+    with fake_gitea({("GET", comments_path): route}) as server:
+        comments = make_client(server).list_issue_comments(PROJ, 42)
+    assert [c["id"] for c in comments] == list(range(100))
+
+
+def test_pagination_non_list_payload_maps_to_transient():
+    """评审 F1：2xx 非 list 载荷不得让未映射 KeyError 逃出（错误映射契约）。"""
+    comments_path = f"{ISSUES_PATH}/42/comments"
+    payload = {f"k{i}": 1 for i in range(api.PAGE_LIMIT + 10)}
+
+    with fake_gitea({("GET", comments_path): lambda rec: (200, [], payload)}) as server:
+        with pytest.raises(ApiTransientError):
+            make_client(server).list_issue_comments(PROJ, 42)
 
 
 def test_get_issue_comment_fetches_single_normalized():

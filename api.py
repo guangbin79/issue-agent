@@ -25,7 +25,8 @@ raises the ApiPaginationError subclass of ApiTransientError instead of
 looping (and allocating) forever;
 callers already map that to defer/retry-later, and a partial list is
 never returned silently (the reconcile's set-difference close would
-mistake unlisted issues for closed ones).
+mistake unlisted issues for closed ones). A paging-ignorant server that
+re-sends the same page is benign: collection closes out deduped.
 
 TLS: the first attempt always verifies the certificate. On a certificate
 verification failure the request is retried with an unverified SSL context
@@ -90,6 +91,12 @@ def _is_cert_error(exc: BaseException) -> bool:
     if isinstance(exc, ssl.SSLCertVerificationError):
         return True
     return isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError)
+
+
+def _dedupe_items(items):
+    """Order-preserving exact dedupe (ag-9deeaa); canonical-JSON keys make
+    dicts compare by content, not identity."""
+    return list({json.dumps(i, sort_keys=True): i for i in items}.values())
 
 
 class GitLabClient:
@@ -278,13 +285,22 @@ class GitLabClient:
         params["limit"] = PAGE_LIMIT
         results = []
         page = 1
+        prev_first = None
         while True:
             params["page"] = page
             data, _ = self._request_json("GET", path, params=params)
-            chunk = data or []
+            chunk = data if isinstance(data, list) else None
+            if chunk is None:  # non-list 2xx payload: mapped defer, not KeyError (F1)
+                raise ApiTransientError(f"gitea api non-list payload: GET {path}")
             results.extend(chunk)
             if len(chunk) < PAGE_LIMIT:
                 return results  # short page: Gitea's last-page signal
+            if prev_first is not None and chunk[0] == prev_first:
+                # Server ignored paging and re-sent the same page — benign
+                # self-hosted Gitea (ag-9deeaa): close out deduped instead of
+                # burning MAX_PAGES and blinding the whole instance.
+                return _dedupe_items(results)
+            prev_first = chunk[0]
             page += 1
             if page > MAX_PAGES:
                 # A hostile/compromised Gitea (or a LAN MITM on the accepted
