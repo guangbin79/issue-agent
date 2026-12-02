@@ -2555,7 +2555,7 @@ def test_monitor_release_sweep_releases_purged_task_missing_on_board(
     client.tasks[TID]["state"] = "closed"
 
     def purged(tid):
-        raise AgoraRejected(f"任务 {tid} 不在服务面（已清理）")
+        raise AgoraRejected("/board -> HTTP 404: 任务 ag-77 不在服务面（已清理）")
 
     client.board = purged
     monitor, state_path, journal, face = conversation_monitor(
@@ -2567,6 +2567,48 @@ def test_monitor_release_sweep_releases_purged_task_missing_on_board(
     assert entry(state_path)["agora_status"] == "cancelled", \
         "残账头段终态化，断补登记复活循环"
     assert any("gone from board" in m for m in journal)
+
+
+def test_monitor_release_sweep_spares_non_404_rejection(
+        tmp_path, monkeypatch):
+    """终闸 B-F1：401/403/429 等非 404 的 4xx 是鉴权/限流病，任务仍在
+    服务面——清扫不得释放（否则活任务孤儿化、交付窗口无人推送）。"""
+    client = FakeAgoraClient()
+
+    def forbidden(tid):
+        raise AgoraRejected("/board -> HTTP 401: token rejected (fake)")
+
+    client.board = forbidden
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+
+    monitor.poll_once()
+
+    assert monitor.tasks() == [(7, TID)], "非 404 的 4xx 不得释放活任务"
+    assert entry(state_path).get("agora_status") != "cancelled", \
+        "鉴权病不得把头段永久终态化"
+    assert any("reconcile sweep failed" in m for m in journal)
+
+
+def test_monitor_release_sweep_stale_snapshot_spares_newer_registration(
+        tmp_path, monkeypatch):
+    """终闸 B-F2：快照→动作之间登记已让位（面板「重试」重登记新 tid）
+    时，旧 tid 的迟到清扫不得覆写新任务头段（head 写是 issue 级）。"""
+    client = FakeAgoraClient()
+
+    def gone(tid):
+        raise AgoraRejected("/board -> HTTP 404: 任务已清理")
+
+    client.board = gone
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+    monitor.register(7, "ag-new")  # 登记已让位给新任务
+
+    monitor._reconcile_sweep_task(7, TID)  # 旧 tid 的迟到清扫
+
+    assert monitor.tasks() == [(7, "ag-new")], "新登记必须存活"
+    assert entry(state_path).get("agora_status") != "cancelled", \
+        "旧 tid 清扫不得把新任务头段写成终态"
 
 
 def test_monitor_release_sweep_repeats_until_board_truth_moves(

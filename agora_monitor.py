@@ -45,7 +45,8 @@ reverify 重排——每任务上限 2 次（计数重启不丢），超限走 i
 
 ag-bc079b（2026-12-02）：注册残留对账清扫——poll 每轮收尾按 board 真态
 复核全部在案 tid：已终态（_TERMINAL_STATES）走既有终态收口、已被服务端
-清理（board 4xx，逐事件路径对其只 journal 永不释放）直接释放，均走
+清理（board 404；其余 4xx 是鉴权/限流病不得误判，逐事件路径对其只
+journal）直接释放，均走
 release 槽位回收语义。堵两类虚占：issue 被外部关单绕过 daemon、冻结窗
 错过终态事件后残账补登记复活循环（107 实测 4.5 小时不认领，重启才解）。
 done 不扫（非 _TERMINAL_STATES：done＋awaiting_external 是交付窗，提前
@@ -211,6 +212,12 @@ def _is_verify_infra_mail(body) -> bool:
 
 # board 主状态（task 行 state）：这三个对本监视器是终态（名额可释放）
 _TERMINAL_STATES = ("merged", "closed", "cancelled")
+
+# ag-bc079b 终闸 B-F1：AgoraRejected 覆盖全部 4xx——只有 404 才是「任务
+# 已被服务端清理」的确定性事实（401/403/429＝鉴权/限流病，任务仍在面，
+# 释放＝孤儿化活任务、交付丢失）；判别口径同 health_digest._agora_probe
+# （message 形状＝"{path} -> HTTP {code}: …"，agora_client._call）。
+_NOT_FOUND_RE = re.compile(r"-> HTTP 404(?:\D|$)")
 
 # non_ff 轮转预算（服务端契约 task_deliver）：≤3 次总尝试，第 4 次起
 # retry_exhausted 终局拒——attempt 已达 3 再收到确定性 force 拒绝时不再
@@ -599,8 +606,9 @@ class AgoraMonitor:
     def _reconcile_sweep(self):
         """注册残留兜底对账（非替换逐事件路径）：poll 每轮收尾按 board
         真态复核全部在案 tid——issue 被外部关单绕过 daemon、冻结窗错过
-        终态事件、任务已被服务端清理（board 4xx，逐事件路径对其只
-        journal 永不释放）时，_active 条目无人释放，名额虚占至重启
+        终态事件、任务已被服务端清理（board 404，逐事件路径对其只
+        journal 永不释放；其余 4xx 是鉴权/限流病不得误判）时，_active
+        条目无人释放，名额虚占至重启
         （107 实测 4.5 小时不认领）。已终态走既有 _finish_terminal、
         已清理直接释放，均经 release 的槽位回收语义（轮末 slot-freed
         补位照常）。跟随既有 poll 节奏，零新增循环；done 不扫（见模块
@@ -615,15 +623,23 @@ class AgoraMonitor:
                               f"reconcile sweep failed: {exc!r}")
 
     def _reconcile_sweep_task(self, iid, tid):
-        """单条目清扫。board 读→release 持 per-issue 对账串行锁（同
-        _reconcile_task 纪律）：与处置路径 register/release 互斥。"""
+        """单条目清扫：board 读在锁外（无状态 GET），释放/落账动作段持
+        per-issue 对账串行锁并先 compare-at-act 复核登记归属（终闸
+        B-F2：快照→动作之间面板「重试」可让位给新 tid——head 写是
+        issue 级，release 的 compare 挡不住 head 覆写）。"""
         try:
             task = self._board_task(tid)
         except AgoraRejected as exc:
-            # 任务已不在服务面（终态后被服务端清理）：确定性事实，登记
-            # 释放；账本头段落 cancelled（最接近的终态语义）断补登记
-            # 复活循环——服务面已无此任务，等不来任何状态迁移
+            if not _NOT_FOUND_RE.search(str(exc)):
+                # 401/403/429 等非 404＝鉴权/限流病：任务仍在服务面，
+                # 释放＝孤儿化活任务（终闸 B-F1）——留待下轮重试
+                raise
+            # 404＝任务已被服务端清理：确定性事实，登记释放；账本头段
+            # 落 cancelled（最接近的终态语义）断补登记复活循环——服务面
+            # 已无此任务，等不来任何状态迁移
             with self._iid_reconcile_lock(iid):
+                if self.active_task(iid) != tid:
+                    return  # compare-at-act：登记已让位，旧 tid 清扫作废
                 self._sync_agora_status(iid, "cancelled")
                 self._journal(f"agora-monitor: issue#{iid} task {tid} "
                               f"gone from board; sweep release: {exc}")
@@ -635,6 +651,8 @@ class AgoraMonitor:
         delivery = task.get("delivery") or {}
         if task_state in _TERMINAL_STATES:
             with self._iid_reconcile_lock(iid):
+                if self.active_task(iid) != tid:
+                    return  # compare-at-act：登记已让位，旧 tid 清扫作废
                 # 头段终态化先行（同主循环口径）：残账若停在旧运行态，
                 # _reconcile_ledger 会以补登记逐窗复活已清扫条目
                 self._sync_agora_status(
