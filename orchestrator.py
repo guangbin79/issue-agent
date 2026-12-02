@@ -112,6 +112,12 @@ _TRUNCATED_MARK = "\n…[内容过长，已截断]"
 _REQUEUE = "__requeue__"
 
 RETRY_MESSAGE = "(系统重试) 请继续处理本 issue 的未尽事项。"
+
+# ag-af6e1a fix4：连续 no-op 确认取消的回炉上限（issue#5/6/7 空转判例）。
+NOOP_REQUEUE_CAP = 2
+
+# no-op 申报标记（判据按问题头部窗口匹配，容忍措辞漂移）。
+_NOOP_DECLARATION_PREFIX = "no-op"
 UNPAUSE_NOTE = "✅ 收到「恢复」，这个 issue 已恢复自动处理。"
 SESSION_INVALID_NOTE = "⚠️ 原来的工作会话失效了，已自动开启新会话继续处理。"
 REVIEW_FAILED_NOTE = ("⚠️ 改动已推送，但推送后的自动检查没跑完（超时或"
@@ -294,6 +300,12 @@ class Orchestrator:
         self.service_name = service_name
         self.verify_command = verify_command or DEFAULT_VERIFY_COMMAND
         self.reconcile_interval = reconcile_interval
+        # ag-af6e1a fix3：启动对账瞬断短重试面（间隔/次数实例属性＝测试注入点）；
+        # _baseline_unbuilt＝重试耗尽后的「基线无效」标记（本 boot 内存面），
+        # 扫描循环据此每轮先重建基线——正常首跑（启动即建成）零行为变化。
+        self._startup_retry_interval_s = 5.0
+        self._startup_reconcile_retries = 3
+        self._baseline_unbuilt = False
         # F114 门审命令（config.review_cmd 透传；空＝协议锚路径）
         self.review_cmd = review_cmd
         # ag-fb9e5a 缺陷2：基线领先防护模板（config.verify_base_prefix
@@ -332,6 +344,11 @@ class Orchestrator:
         # 语义 Router（P1-5 每次新会话；计划 Task 2 只注入保存；Task 3
         # decide 才消费）。legacy 恒 None。
         self.router = router
+        # ag-af6e1a fix2：注入 Router 的决策等待收敛到 Router 预算（缺省
+        # 180s，env 覆盖）——daemon 传入的 worker 预算不再外溢到决策路径；
+        # 超时 TurnTimeout 由 _agora_route 既有 defer 分支消化。
+        if router is not None:
+            router._timeout_s = runner.router_decision_timeout_s()
         # agora 任务监视器（计划 Task 3）：登记派发后的活动任务并轮询；
         # start/stop 随本类生命周期。legacy 恒 None。
         self.agora_monitor = agora_monitor
@@ -430,7 +447,7 @@ class Orchestrator:
         # D1: the startup reconcile is the one call not yet behind a guard —
         # a failure (API down at boot) must journal, never crash the daemon;
         # the worker retries it on the interval via the same path.
-        self._safe_reconcile()
+        self._startup_reconcile()
         self._workers = [
             threading.Thread(
                 target=self._worker_loop, name=f"issue-agent-worker-{n}", daemon=True)
@@ -519,6 +536,27 @@ class Orchestrator:
         except Exception as exc:
             self._journal(f"reconcile: failed: {exc!r}")
 
+    def _startup_reconcile(self):
+        """ag-af6e1a fix3：启动对账瞬断短重试——以「账本基线是否建成」为
+        成败判据（reconcile 内部吞 ApiTransientError 早退），失败重试 ×3
+        （间隔可注入）；耗尽仍败置 _baseline_unbuilt 标记，扫描循环每轮
+        先重建基线、成功即恢复认领（107 判例：开机竞态 9 分钟才自愈）。"""
+        attempts = 1 + self._startup_reconcile_retries
+        for attempt in range(attempts):
+            self._safe_reconcile()
+            with self._ledger_lock:
+                built = state.load_state(
+                    self.state_path, warn=self._journal).get("baselined") is True
+            if built:
+                return
+            if attempt < attempts - 1:
+                self._journal(f"startup: baseline not built (attempt "
+                              f"{attempt + 1}/{attempts}), retrying")
+                time.sleep(self._startup_retry_interval_s)
+        self._baseline_unbuilt = True
+        self._journal("startup: baseline still unbuilt after retries — "
+                      "scan loop will rebuild it each round")
+
     # ------------------------------------------------------------- scan (v2)
 
     def _scan_loop(self):
@@ -537,6 +575,18 @@ class Orchestrator:
         认领的唯一入口——reconcile 只对账不认领（协议第 1/2 条）。"""
         if not self.machine_id:
             return
+        # ag-af6e1a fix3：本 boot 启动重试耗尽（基线无效标记）→ scan 每轮
+        # 先重建基线，成功即恢复认领，仍败本轮不认领；正常首跑零变化。
+        if self._baseline_unbuilt:
+            self._journal("scan: baseline unbuilt — rebuilding before claiming")
+            self._safe_reconcile()
+            with self._ledger_lock:
+                built = state.load_state(
+                    self.state_path, warn=self._journal).get("baselined") is True
+            if built:
+                self._baseline_unbuilt = False  # 基线重建成功：恢复认领
+            else:
+                return
         try:
             issues = self.api.list_open_issues(self.project)
         except api.ApiAuthError as exc:
@@ -785,6 +835,9 @@ class Orchestrator:
                 entry = ledger["issues"][key]
             entry["status"] = {"pause": "paused", "unpause": "active",
                                "close": "done", "reopen": "active"}[action]
+            if action == "reopen":
+                # ag-af6e1a fix4：重开＝人工续办指令，no-op 连续计数归零
+                entry.pop("noop_cancel_count", None)
             if action == "close":
                 entry["claimed_at"] = None
                 # close-push owns the branch from here; a surviving mark
@@ -1475,6 +1528,17 @@ class Orchestrator:
         通道（评论被旧 goal 顶替），注册表失联窗口的重试必须重跑 preflight。"""
         body = (f"issue#{iid} 新评论（note {note_id or 0}）需要你处理："
                 f"\n\n{message}")
+        # ag-af6e1a fix5：resume 回合的 worker 上下文带 issue 标题+正文
+        # （与首轮同源，_issue_context）——worker 只见答复评论会称
+        # 「原始需求缺失」被迫重复提问（issue#459）。与首轮同限幅
+        # （_truncate_utf8/MAX_MESSAGE_BYTES）；best-effort：拉不到维持
+        # 纯评论直通，绝不因上下文缺失阻塞。
+        issue = self._issue_context(iid)
+        if isinstance(issue, dict):
+            body = _truncate_utf8(
+                f"issue#{iid}「{issue.get('title') or ''}」原始需求：\n"
+                f"{issue.get('body') or ''}",
+                MAX_MESSAGE_BYTES) + f"\n\n---\n\n{body}"
         # 取消传播窗口（2026-11-16 #360 判例：任务已 cancelled 而注册表/
         # poll 未及释放，post 给死任务 200 吞评论）：发帖前 board 实判
         # 终态，终态直接回落 Router 新回合（读失败按存活处置＝旧行为）。
@@ -3072,6 +3136,8 @@ class Orchestrator:
 
     def _handle_requeue(self, iid):
         """Retry turn for a recycled/deferred issue; skips if the ledger moved on."""
+        parked = False
+        noop_count = 0
         with self._ledger_lock:
             ledger = state.load_state(self.state_path, warn=self._journal)
             entry = ledger["issues"].get(str(iid))
@@ -3084,13 +3150,36 @@ class Orchestrator:
                 # 持有的 issue（startup 孤儿回收/claim-timeout 同经此门）
                 self._journal(f"requeue: issue#{iid} skipped (yielded)")
                 return
-            entry["status"] = "pending"
-            entry["claimed_at"] = _now_iso()
-            session_id = entry.get("session_id")
-            # agora 重试保持原回合 client_key：note 段取自 claim 已消费的
-            # last_note_id（同 note 重放＝同 key，服务端幂等取回原任务）。
-            note_id = entry.get("last_note_id")
+            # ag-af6e1a fix4：no-op 上限闸——「no-op 申报＋确认取消」收尾的
+            # 轮记连续计数，达 2 轮置终态 parked-noop（reopen 人工续办）；
+            # 申报按水位裁决，失败轮残留冻结计数（B 册 Medium 判例）。
+            verdict, qtime = self._noop_round_verdict(entry)
+            if verdict is True:
+                noop_count = int(entry.get("noop_cancel_count") or 0) + 1
+                entry["noop_cancel_count"] = noop_count
+                entry["noop_question_time"] = qtime
+                if noop_count >= NOOP_REQUEUE_CAP:
+                    entry["status"] = "parked-noop"
+                    entry["claimed_at"] = None
+                    parked = True
+            elif verdict is False:
+                entry.pop("noop_cancel_count", None)  # 非连续：计数归零
+                entry["noop_question_time"] = qtime
+            if not parked:
+                entry["status"] = "pending"
+                entry["claimed_at"] = _now_iso()
+                session_id = entry.get("session_id")
+                # agora 重试保持原回合 client_key：note 段取自 claim 已消费的
+                # last_note_id（同 note 重放＝同 key，服务端幂等取回原任务）。
+                note_id = entry.get("last_note_id")
             state.save_state(self.state_path, ledger)
+        if parked:
+            self._journal(f"requeue: issue#{iid} parked (parked-noop after "
+                          f"{noop_count} consecutive noop rounds)")
+            self._post_note(
+                iid, f"⏸️ 连续 {noop_count} 轮确认无事可做，暂停自动处理；"
+                     "如需继续请补充说明后重开。")
+            return
         message = RETRY_MESSAGE
         event = None
         if self.agora_client is not None and note_id is not None:
@@ -3111,6 +3200,25 @@ class Orchestrator:
         self._run_turn(iid, message=message, title=f"issue#{iid}: retry"[:40],
                        session_id=session_id, action="continue",
                        event=event, note_id=note_id)
+
+    @staticmethod
+    def _noop_round_verdict(entry):
+        """(verdict, qtime)：True＝no-op 申报（头部窗口标记，容忍漂移）＋
+        确认取消（agora_status 头段 cancelled）；False＝本轮非 no-op 信号
+        （归零）；None＝申报已在上一闸裁决过（失败轮残留——冻结计数）。"""
+        question = entry.get("agora_question")
+        if not isinstance(question, dict):
+            return False, None
+        qtime = question.get("time")
+        if not isinstance(qtime, (int, float)) \
+                or qtime <= (entry.get("noop_question_time") or 0):
+            return None, None
+        body = question.get("body")
+        noop = isinstance(body, str) \
+            and _NOOP_DECLARATION_PREFIX in body.lstrip().lower()[:64]
+        cancelled = (entry.get("agora_status") or "").split("/", 1)[0] \
+            == "cancelled"
+        return (noop and cancelled), qtime
 
     def _note_body(self, iid, note_id):
         """按 note id 取回评论正文（agora 重试的直通保真）；失败返回

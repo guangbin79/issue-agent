@@ -768,3 +768,36 @@ class TestCredentialPrefix:
             "/tmp", "t", "正文", 30, str(tmp_path / "sid.txt"),
             cred_prefix="L1\nL2", popen=recording_popen)
         assert seen[0][-1] == "L1\nL2\n\n正文"
+
+
+# --- ag-af6e1a fix2: Router 决策子进程等待上限 -------------------------------
+
+class TestRouterDecisionTimeout:
+    """决策子进程等待与 worker 预算解耦（180s 缺省，env 覆盖）；超时走
+    既有 TurnTimeout→defer 通道，绝不静默空结果。"""
+
+    def test_router_timeout_default_is_180s(self, monkeypatch):
+        monkeypatch.delenv(runner.ROUTER_TIMEOUT_ENV, raising=False)
+        assert runner.DEFAULT_ROUTER_TIMEOUT_S == 180
+        assert runner.router_decision_timeout_s() == 180
+
+    def test_router_timeout_env_override(self, monkeypatch):
+        monkeypatch.setenv(runner.ROUTER_TIMEOUT_ENV, "42")
+        assert runner.router_decision_timeout_s() == 42
+
+    def test_router_timeout_env_garbage_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv(runner.ROUTER_TIMEOUT_ENV, "not-a-number")
+        assert runner.router_decision_timeout_s() == 180
+
+    def test_router_timeout_floor_is_one_second(self, monkeypatch):
+        monkeypatch.setenv(runner.ROUTER_TIMEOUT_ENV, "0")
+        assert runner.router_decision_timeout_s() == 1
+
+    def test_router_timeout_expiry_raises_turntimeout_not_silent(self):
+        def hung_run(argv, cwd, env, capture_output, text, timeout):
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+
+        with pytest.raises(runner.TurnTimeout):
+            runner._turn(["opencode", "run", "--format", "json"], cwd=".",
+                         timeout_s=runner.router_decision_timeout_s(),
+                         run=hung_run, session_targeted=False)

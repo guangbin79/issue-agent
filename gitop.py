@@ -134,6 +134,13 @@ def _run(cmd, cwd, env=None):
     *env* (optional) carries extra variables (GIT_ASKPASS credential feed).
     """
     full_env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    # ag-af6e1a fix1：网络子进程（fetch/push/ls-remote 等全走本咽喉）永不
+    # 交互挂起——BatchMode 禁口令提示、ConnectTimeout 限链路握手（107
+    # 判例：ssh 口令提示冻结 turn 线程 2.5h）。用户显式设置的
+    # GIT_SSH_COMMAND 不覆盖（与 os.environ 合并语义）。
+    if "GIT_SSH_COMMAND" not in os.environ:
+        full_env["GIT_SSH_COMMAND"] = (
+            "ssh -o BatchMode=yes -o ConnectTimeout=10")
     if env:
         full_env.update(env)
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True,

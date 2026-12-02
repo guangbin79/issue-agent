@@ -51,7 +51,9 @@ import threading
 from datetime import datetime, timezone
 from typing import Callable, Optional, Union
 
-STATUSES = ("adopted", "active", "done", "paused", "blocked", "defer", "pending")
+STATUSES = ("adopted", "active", "done", "paused", "blocked", "defer", "pending",
+            # ag-af6e1a fix4：连续 no-op 确认取消的终态（reopen 人工续办）
+            "parked-noop")
 # 双机认领协议 v2：认领态（none=未认领/candidate=裁决窗内/owned=我持有/
 # yielded=已让位或认输——他机持有，永不自动重认）
 CLAIM_STATES = ("none", "candidate", "owned", "yielded")
@@ -119,6 +121,12 @@ def _new_issue(status: str) -> dict:
         "router_deliverable": None,
         # F160 二段⑦：worker 提问呈面记录（monitor 首写方）
         "agora_question": None,
+        # ag-af6e1a fix4：连续 no-op 确认取消的回炉计数（达 NOOP_REQUEUE_CAP
+        # 即 parked-noop 终态；非连续轮/reopen 归零）
+        "noop_cancel_count": 0,
+        # 已裁决申报的时钟水位（该申报时间之后的申报才算新一轮证据；
+        # 失败轮的陈旧残留不得复计）
+        "noop_question_time": None,
         # 双机认领协议 v2：最早认领终身有效（claim 评论 id 面）
         "owner": {"machine": None, "claim_comment_id": None},
         "claim_state": "none",
@@ -160,6 +168,9 @@ def _normalize(state: dict) -> dict:
             "router_deliverable": entry.get("router_deliverable"),
             # F160 二段⑦：worker 提问呈面记录（dict 整体透传，最新覆盖）
             "agora_question": entry.get("agora_question"),
+            # ag-af6e1a fix4：no-op 连续回炉计数（旧账缺键 → 0，向后兼容）
+            "noop_cancel_count": int(entry.get("noop_cancel_count") or 0),
+            "noop_question_time": entry.get("noop_question_time"),
             # 双机认领 v2 字段：旧账缺键 → 默认（向后兼容）
             "owner": _norm_owner(entry.get("owner")),
             "claim_state": entry.get("claim_state", "none"),

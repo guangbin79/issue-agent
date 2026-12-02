@@ -12,6 +12,7 @@ stdlib http package must be cached in sys.modules BEFORE PKG_DIR goes back
 onto sys.path.
 """
 
+import itertools
 import json
 import os
 import queue as queue_mod
@@ -4739,3 +4740,311 @@ def test_review_phase_session_gets_rotated_model(tmp_path, monkeypatch):
         assert reviews[0]["model"] == "p1/gpt-4.1"
     finally:
         h.orch.stop()
+
+
+# --------------------------------------------------------------------------
+# ag-af6e1a fix2-5: router timeout / baseline retry / noop cap / resume body
+# --------------------------------------------------------------------------
+
+class _RouterReply:
+    def __init__(self, text):
+        self.reply_text = text
+
+
+def _wire_router(tmp_path, monkeypatch, timeout_s=1800):
+    """真 SemanticRouter，注入 daemon 的 worker 预算（1800s）。"""
+    template = tmp_path / "ROUTER.md"
+    template.write_text("{{AVAILABLE_MODELS}}")
+    return router_mod.SemanticRouter(
+        template_path=template, cwd=str(tmp_path), router_model="p/m",
+        timeout_s=timeout_s)
+
+
+def test_router_timeout_orchestrator_clamps_injected_router(
+        tmp_path, monkeypatch):
+    """注入 Router 决策等待收敛到 Router 预算（180s，非 worker 预算外溢）。"""
+    monkeypatch.delenv(runner.ROUTER_TIMEOUT_ENV, raising=False)
+    rt = _wire_router(tmp_path, monkeypatch, timeout_s=1800)
+    Harness(tmp_path, monkeypatch, start=False, router=rt, opencode_timeout=1800)
+    assert rt._timeout_s == runner.router_decision_timeout_s() == 180
+
+    seen = []
+    rt._new_session = lambda **kw: seen.append(kw) or _RouterReply(
+        '{"schema_version": 1, "action": "ignore", "title": "t", '
+        '"goal": "g", "model": "p/m", "reason": "r"}')
+    rt.decide(iid=1, event={"kind": "x"},
+              issue_context={"title": "t", "body": "b"},
+              available_models=["p/m"])
+    assert seen[0]["timeout_s"] == 180, "decide 实际等待参数＝Router 预算"
+
+
+def test_router_timeout_env_override_reaches_orchestrator_router(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv(runner.ROUTER_TIMEOUT_ENV, "77")
+    rt = _wire_router(tmp_path, monkeypatch, timeout_s=1800)
+    Harness(tmp_path, monkeypatch, start=False, router=rt, opencode_timeout=1800)
+    assert rt._timeout_s == 77
+
+
+def test_baseline_retry_startup_reconcile_retries_transient_failures(
+        tmp_path, monkeypatch):
+    """启动对账瞬断按「基线是否建成」判成败重试 ×3；耗尽落未建标记。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    st = h.ledger()
+    st["baselined"] = False
+    state.save_state(h.state_path, st)
+    calls = []
+
+    def failing_reconcile():
+        calls.append(1)
+        raise api.ApiTransientError("gitea down at boot")
+
+    monkeypatch.setattr(h.orch, "reconcile", failing_reconcile)
+    h.orch._startup_retry_interval_s = 0
+    h.orch._startup_reconcile()
+    assert len(calls) == 4, "首跑＋3 次重试"
+    assert h.journal("startup: baseline not built (attempt")
+    assert h.journal("baseline still unbuilt")
+
+
+def test_baseline_retry_startup_reconcile_stops_once_baselined(
+        tmp_path, monkeypatch):
+    """网络中途恢复：重试即停，基线建成。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    st = h.ledger()
+    st["baselined"] = False
+    state.save_state(h.state_path, st)
+    calls = []
+
+    def recovering_reconcile():
+        calls.append(1)
+        if len(calls) >= 2:
+            s = state.load_state(h.state_path)
+            s["baselined"] = True
+            state.save_state(h.state_path, s)
+
+    monkeypatch.setattr(h.orch, "reconcile", recovering_reconcile)
+    h.orch._startup_retry_interval_s = 0
+    h.orch._startup_reconcile()
+    assert len(calls) == 2
+    assert not h.journal("baseline still unbuilt")
+
+
+def test_baseline_retry_scan_rebuilds_baseline_before_claiming(
+        tmp_path, monkeypatch):
+    """基线未建 → scan 每轮先重建基线，成功即恢复认领。"""
+    h = Harness(tmp_path, monkeypatch, start=False, machine_id="mach-a")
+    st = h.ledger()
+    st["baselined"] = False
+    state.save_state(h.state_path, st)
+    h.orch._baseline_unbuilt = True  # 启动对账重试耗尽的降级标记
+    rebuilds, lists = [], []
+
+    def rebuilding_reconcile():
+        rebuilds.append(1)
+        s = state.load_state(h.state_path)
+        s["baselined"] = True
+        state.save_state(h.state_path, s)
+
+    monkeypatch.setattr(h.orch, "reconcile", rebuilding_reconcile)
+    real_list = h.api.list_open_issues
+
+    def listing(project):
+        lists.append(1)
+        return real_list(project)
+
+    monkeypatch.setattr(h.api, "list_open_issues", listing)
+    h.orch._scan_once()
+    assert len(rebuilds) == 1 and len(lists) == 1, "先重建基线，成功即认领"
+    assert not h.orch._baseline_unbuilt, "重建成功标记清除（恢复认领）"
+
+
+def test_baseline_retry_scan_skips_claiming_while_baseline_unbuilt(
+        tmp_path, monkeypatch):
+    """重建仍败：本轮不认领，下轮再试。"""
+    h = Harness(tmp_path, monkeypatch, start=False, machine_id="mach-a")
+    st = h.ledger()
+    st["baselined"] = False
+    state.save_state(h.state_path, st)
+    h.orch._baseline_unbuilt = True  # 启动对账重试耗尽的降级标记
+    rebuilds, lists = [], []
+
+    def hopeless_reconcile():
+        rebuilds.append(1)  # API 仍不可达：基线建不成
+
+    monkeypatch.setattr(h.orch, "reconcile", hopeless_reconcile)
+
+    def listing(project):
+        lists.append(1)
+        return []
+
+    monkeypatch.setattr(h.api, "list_open_issues", listing)
+    h.orch._scan_once()
+    assert len(rebuilds) == 1 and not lists, "仍败本轮不认领"
+    assert h.journal("scan: baseline unbuilt")
+
+
+_NOOP_T = itertools.count(10 ** 9, 1000)  # 严格递增的申报时钟（测试面）
+
+
+def _seed_noop_round(h, iid=11, count=None):
+    """seed 一条「上一轮以 no-op 申报＋确认取消收尾」的 defer 单。"""
+    st = state.load_state(h.state_path)
+    state.adopt_existing(st, {iid: [101]})
+    entry = st["issues"][str(int(iid))]
+    entry["status"] = "defer"
+    entry["claimed_at"] = None
+    entry["agora_status"] = "cancelled"
+    entry["agora_question"] = {"tid": "t1", "body": "no-op: 没有可做的改动",
+                               "time": next(_NOOP_T)}
+    if count is not None:
+        entry["noop_cancel_count"] = count
+    state.save_state(h.state_path, st)
+
+
+def test_noop_cap_second_consecutive_noop_parks_instead_of_requeue(
+        tmp_path, monkeypatch):
+    """连续两次 no-op 确认取消：第二次置终态 parked-noop＋issue 评论。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    turns = []
+    monkeypatch.setattr(h.orch, "_run_turn",
+                        lambda *a, **k: turns.append((a, k)))
+    _seed_noop_round(h)
+    h.orch._handle_requeue(11)
+    entry = h.entry(11)
+    assert entry["status"] == "pending" and entry["noop_cancel_count"] == 1
+    assert len(turns) == 1, "第一次 no-op 回炉照常重派"
+
+    _seed_noop_round(h, count=1)  # 第二轮同形态收尾（连续）
+    h.orch._handle_requeue(11)
+    entry = h.entry(11)
+    assert entry["status"] == "parked-noop", "连续两次 no-op：不再 requeue"
+    assert entry["claimed_at"] is None
+    assert len(turns) == 1, "park 后不再派发"
+    assert any("连续 2 轮确认无事可做" in body
+               for _iid, body in h.api.posts), "issue 评论告知暂停＋重开路径"
+
+
+def test_noop_cap_counter_resets_on_non_noop_round(tmp_path, monkeypatch):
+    """非 no-op 收尾的回炉不计入、且清零连续计数。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    turns = []
+    monkeypatch.setattr(h.orch, "_run_turn",
+                        lambda *a, **k: turns.append((a, k)))
+    st = state.load_state(h.state_path)
+    state.adopt_existing(st, {11: [101]})
+    entry = st["issues"]["11"]
+    entry["status"] = "defer"
+    entry["claimed_at"] = None
+    entry["agora_status"] = "done"      # 上一轮不是取消收尾
+    entry["noop_cancel_count"] = 1      # 此前有一轮 no-op
+    state.save_state(h.state_path, st)
+    h.orch._handle_requeue(11)
+    entry = h.entry(11)
+    assert entry["status"] == "pending"
+    assert entry["noop_cancel_count"] == 0, "非连续：计数归零"
+    assert len(turns) == 1
+
+
+def test_noop_cap_tolerates_declaration_prefix_drift(tmp_path, monkeypatch):
+    """措辞漂移仍识别（头部窗口含 no-op 标记）；cancelled 但无标记不计。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    turns = []
+    monkeypatch.setattr(h.orch, "_run_turn",
+                        lambda *a, **k: turns.append((a, k)))
+    _seed_noop_round(h)
+    st = state.load_state(h.state_path)
+    st["issues"]["11"]["agora_question"]["body"] = \
+        "零新增提交，no-op 申报：无事可做。"
+    state.save_state(h.state_path, st)
+    h.orch._handle_requeue(11)
+    assert h.entry(11)["noop_cancel_count"] == 1, "漂移前缀仍计为 no-op 确认"
+
+    st = state.load_state(h.state_path)
+    st["issues"]["11"]["status"] = "defer"
+    st["issues"]["11"]["claimed_at"] = None
+    st["issues"]["11"]["agora_question"] = {  # 新申报（新时钟）：真澄清问题
+        "tid": "t1", "body": "请问 verify 命令怎么跑？", "time": next(_NOOP_T)}
+    state.save_state(h.state_path, st)
+    h.orch._handle_requeue(11)
+    entry = h.entry(11)
+    assert entry["status"] == "pending" and entry["noop_cancel_count"] == 0, \
+        "无标记不计入且归零"
+    assert len(turns) == 2
+
+
+def test_noop_cap_counter_resets_on_reopen(tmp_path, monkeypatch):
+    """人工重开：终态解除＋连续计数归零。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    st = state.load_state(h.state_path)
+    state.adopt_existing(st, {11: [101]})
+    entry = st["issues"]["11"]
+    entry["status"] = "parked-noop"
+    entry["noop_cancel_count"] = 2
+    state.save_state(h.state_path, st)
+    h.orch._handle_event({
+        "action": "reopened",
+        "issue": {"number": 11, "title": "构建失败", "body": "b",
+                  "state": "open"},
+        "repository": {"full_name": "acme/widget"},
+    })
+    entry = h.entry(11)
+    assert entry["status"] == "active"
+    assert entry["noop_cancel_count"] == 0
+
+
+def test_noop_cap_failed_retry_round_does_not_double_count(
+        tmp_path, monkeypatch):
+    """失败轮（worker 未跑，账本残留上轮申报）不复计也不清零——
+    中断重试链后，下一个真 no-op 轮才凑满上限（B 册 Medium 判例）。"""
+    h = Harness(tmp_path, monkeypatch, start=False)
+    turns = []
+    monkeypatch.setattr(h.orch, "_run_turn",
+                        lambda *a, **k: turns.append((a, k)))
+    _seed_noop_round(h)                     # round N：no-op＋cancelled 收尾
+    h.orch._handle_requeue(11)              # count=1
+    assert h.entry(11)["noop_cancel_count"] == 1
+
+    st = state.load_state(h.state_path)     # round N+1：agora 瞬断走 defer
+    st["issues"]["11"]["status"] = "defer"  # worker 未跑，账本残留原申报
+    st["issues"]["11"]["claimed_at"] = None
+    state.save_state(h.state_path, st)
+    h.orch._handle_requeue(11)
+    entry = h.entry(11)
+    assert entry["status"] == "pending"
+    assert entry["noop_cancel_count"] == 1, "失败轮冻结计数（不误计不清零）"
+    assert len(turns) == 2
+
+    _seed_noop_round(h, count=1)            # round N+2：真 no-op 轮（新申报）
+    h.orch._handle_requeue(11)
+    entry = h.entry(11)
+    assert entry["status"] == "parked-noop", "新申报凑满上限才 park"
+
+
+def test_resume_body_relay_carries_issue_title_and_body(
+        tmp_path, monkeypatch):
+    """resume 直通上下文带 issue 标题+正文（与首轮同源），不只注新 note。"""
+    agora = FakeAgoraClient()
+    h = Harness(tmp_path, monkeypatch, start=False, agora_client=agora)
+    h.api.issue_records[11] = {"title": "修复构建", "body": "master 红了请修"}
+    assert h.orch._agora_relay_comment(11, "t1", "答复：可以，请继续", 101)
+    post = agora.posts[-1]
+    assert post["kind"] == "question"
+    assert "修复构建" in post["body"], "issue 标题随上下文直达 worker"
+    assert "master 红了请修" in post["body"], "issue 正文随上下文直达 worker"
+    assert "答复：可以，请继续" in post["body"], "新评论本体仍在（不只注正文）"
+
+
+def test_resume_body_relay_without_issue_context_falls_back(
+        tmp_path, monkeypatch):
+    """issue 上下文拉取失败：直通不阻塞，降级纯评论正文。"""
+    agora = FakeAgoraClient()
+    h = Harness(tmp_path, monkeypatch, start=False, agora_client=agora)
+
+    def broken_issue(project, number):
+        raise api.ApiTransientError("gitea down")
+
+    monkeypatch.setattr(h.api, "get_issue", broken_issue)
+    assert h.orch._agora_relay_comment(11, "t1", "答复：可以，请继续", 101)
+    post = agora.posts[-1]
+    assert "答复：可以，请继续" in post["body"]

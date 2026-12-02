@@ -1422,3 +1422,39 @@ def test_push_verified_commit_narrows_connection_transport_matches(
         monkeypatch.setattr(gitop, "_run", canned(ssh))
         with pytest.raises(PushFailed):
             push_verified_commit(repo, 7, "a" * 40, "ssh://g.invalid/r.git")
+
+
+# --- ag-af6e1a fix1: git 网络子进程 BatchMode/ConnectTimeout 注入 -----------
+
+def test_git_batchmode_env_injected_for_ssh_network_ops(monkeypatch):
+    """_run 单咽喉注入 GIT_SSH_COMMAND（BatchMode/ConnectTimeout=10）。"""
+    captured = {}
+
+    def fake_run(cmd, cwd, capture_output, text, env):
+        captured["cwd"] = cwd
+        captured["env"] = env
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gitop.subprocess, "run", fake_run)
+    monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
+    gitop._run(["git", "ls-remote", "https://x.invalid/r.git"], cwd="/tmp")
+    ssh = captured["env"]["GIT_SSH_COMMAND"]
+    assert "-o BatchMode=yes" in ssh, "口令提示禁用：永不交互挂起"
+    assert "-o ConnectTimeout=10" in ssh, "链路握手上限 10s"
+    assert captured["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert captured["cwd"] == "/tmp"
+
+
+def test_git_batchmode_user_explicit_ssh_command_not_overridden(monkeypatch):
+    """用户显式设置的 GIT_SSH_COMMAND 不被覆盖（os.environ 合并语义）。"""
+    captured = {}
+
+    def fake_run(cmd, cwd, capture_output, text, env):
+        captured["env"] = env
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gitop.subprocess, "run", fake_run)
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /my/key -o ConnectTimeout=3")
+    gitop._run(["git", "fetch", "x"], cwd="/tmp")
+    assert captured["env"]["GIT_SSH_COMMAND"] == \
+        "ssh -i /my/key -o ConnectTimeout=3"
