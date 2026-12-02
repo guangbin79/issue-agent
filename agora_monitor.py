@@ -43,6 +43,15 @@ board 核对 done 驻留（非 in_gate、非 awaiting_external）后登记 ≥5 
 延迟复查（持久 sidecar），下轮 sweep 复查仍驻留则以 dispatcher 凭据
 reverify 重排——每任务上限 2 次（计数重启不丢），超限走 issue 报警评论。
 
+ag-bc079b（2026-12-02）：注册残留对账清扫——poll 每轮收尾按 board 真态
+复核全部在案 tid：已终态（_TERMINAL_STATES）走既有终态收口、已被服务端
+清理（board 4xx，逐事件路径对其只 journal 永不释放）直接释放，均走
+release 槽位回收语义。堵两类虚占：issue 被外部关单绕过 daemon、冻结窗
+错过终态事件后残账补登记复活循环（107 实测 4.5 小时不认领，重启才解）。
+done 不扫（非 _TERMINAL_STATES：done＋awaiting_external 是交付窗，提前
+释放会弃置待推 handoff）——交付窗与 done 驻留仍归逐事件路径与 reverify
+自愈（ag-52d0d3）管。
+
 活动名额（max_active，接线 config.max_parallel）为原子 check-and-reserve
 （F3）；_run_turn 返回不释放——释放权只在本状态机（终态）与回合失败出口。
 agora 任务自身的 origin push 只经 push_verified_commit（精确 SHA、绝不动
@@ -452,6 +461,10 @@ class AgoraMonitor:
             self._reverify_sweep()  # ag-52d0d3：verify 机械失败延迟复查
         except Exception as exc:
             self._journal(f"agora-monitor: reverify sweep failed: {exc!r}")
+        try:
+            self._reconcile_sweep()  # ag-bc079b：注册残留兜底对账清扫
+        except Exception as exc:
+            self._journal(f"agora-monitor: reconcile sweep failed: {exc!r}")
         self._heartbeat_tick()
         with self._guard:  # ag-6f53fa：轮末原子读清本轮释放数
             released = self._released
@@ -580,6 +593,53 @@ class AgoraMonitor:
         if task_state == "running" \
                 and task.get("deliverable") in _STALL_DELIVERABLES:
             self._stall_ladder(iid, tid, task)
+
+    # ---- 注册残留对账清扫（ag-bc079b）----
+
+    def _reconcile_sweep(self):
+        """注册残留兜底对账（非替换逐事件路径）：poll 每轮收尾按 board
+        真态复核全部在案 tid——issue 被外部关单绕过 daemon、冻结窗错过
+        终态事件、任务已被服务端清理（board 4xx，逐事件路径对其只
+        journal 永不释放）时，_active 条目无人释放，名额虚占至重启
+        （107 实测 4.5 小时不认领）。已终态走既有 _finish_terminal、
+        已清理直接释放，均经 release 的槽位回收语义（轮末 slot-freed
+        补位照常）。跟随既有 poll 节奏，零新增循环；done 不扫（见模块
+        头注释——交付窗协议语义）。"""
+        for iid, tid in self.tasks():
+            if tid is None:  # reserve 占位（回合在途，tid 未定）
+                continue
+            try:
+                self._reconcile_sweep_task(iid, tid)
+            except Exception as exc:  # 单任务病不拖垮整轮清扫
+                self._journal(f"agora-monitor: issue#{iid} task {tid} "
+                              f"reconcile sweep failed: {exc!r}")
+
+    def _reconcile_sweep_task(self, iid, tid):
+        """单条目清扫。board 读→release 持 per-issue 对账串行锁（同
+        _reconcile_task 纪律）：与处置路径 register/release 互斥。"""
+        try:
+            task = self._board_task(tid)
+        except AgoraRejected as exc:
+            # 任务已不在服务面（终态后被服务端清理）：确定性事实，登记
+            # 释放；账本头段落 cancelled（最接近的终态语义）断补登记
+            # 复活循环——服务面已无此任务，等不来任何状态迁移
+            with self._iid_reconcile_lock(iid):
+                self._sync_agora_status(iid, "cancelled")
+                self._journal(f"agora-monitor: issue#{iid} task {tid} "
+                              f"gone from board; sweep release: {exc}")
+                self.release(iid, tid)
+            return
+        except (AgoraUnavailable, AgoraProtocolError):
+            return  # 瞬断：主循环已 journal，下一轮天然重试
+        task_state = task.get("state")
+        delivery = task.get("delivery") or {}
+        if task_state in _TERMINAL_STATES:
+            with self._iid_reconcile_lock(iid):
+                # 头段终态化先行（同主循环口径）：残账若停在旧运行态，
+                # _reconcile_ledger 会以补登记逐窗复活已清扫条目
+                self._sync_agora_status(
+                    iid, self._status_text(task_state, delivery))
+                self._finish_terminal(iid, tid, task_state, delivery)
 
     # ---- 僵态升级阶梯（ag-da7410 C）----
 

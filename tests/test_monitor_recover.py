@@ -67,7 +67,8 @@ def test_release_then_one_round_reregisters_from_ledger(tmp_path):
     monitor.poll_once()
 
     assert (IID, TID) in monitor.tasks()
-    assert monitor._client.board_calls == [TID], "同轮即交 board 对账"
+    # 两读＝主循环对账一读＋注册残留清扫（ag-bc079b）每轮复核一读
+    assert monitor._client.board_calls == [TID, TID], "同轮即交 board 对账"
     assert any("re-registered" in m for m in journal)
 
 
@@ -151,12 +152,13 @@ def test_retry_cooldown_throttles_dormant_reregistration(tmp_path):
 
     monitor.poll_once()  # 首次补登记（无节流档案）
     assert (IID, TID) in monitor.tasks()
-    assert monitor._client.board_calls == [TID]
+    # 两读＝主循环＋清扫复核（ag-bc079b）
+    assert monitor._client.board_calls == [TID, TID]
 
     monitor.release(IID, TID)  # 模拟 blocked 再收口（休眠稳态）
     monitor.poll_once()  # 节流窗内：不重登记、零 board 调用
     assert monitor.tasks() == []
-    assert monitor._client.board_calls == [TID]
+    assert monitor._client.board_calls == [TID, TID]
     assert len([m for m in journal if "re-registered" in m]) == 1
 
     with monitor._guard:  # 人为拨老节流档案：模拟一个窗口流逝
@@ -164,7 +166,7 @@ def test_retry_cooldown_throttles_dormant_reregistration(tmp_path):
             agora_monitor._RECONCILE_RETRY_S + 1)
     monitor.poll_once()  # 窗过后：恢复补登记
     assert (IID, TID) in monitor.tasks()
-    assert monitor._client.board_calls == [TID, TID]
+    assert monitor._client.board_calls == [TID, TID, TID, TID]
     assert len([m for m in journal if "re-registered" in m]) == 2
 
 

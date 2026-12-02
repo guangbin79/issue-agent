@@ -2465,3 +2465,123 @@ def test_verify_infra_state_survives_restart(tmp_path, monkeypatch):
     monitor_b.poll_once()
     assert len(client_b.reverify_calls) == 2
     assert reverify_store(state_path)[TID]["count"] == 2
+
+# --- 注册残留对账清扫（ag-bc079b）---------------------------------------------
+
+
+class FreezeWindowClient(FakeAgoraClient):
+    """冻结窗替身：thaw 前 board 一律不可达（错过终态事件窗），thaw 后
+    恢复真实板面。"""
+
+    def __init__(self):
+        super().__init__()
+        self.thawed = False
+
+    def board(self, tid):
+        if not self.thawed:
+            raise AgoraUnavailable("daemon frozen window (fake)")
+        return super().board(tid)
+
+
+def test_monitor_release_sweep_releases_terminal_entry_and_recovers_slot(
+        tmp_path, monkeypatch):
+    """断言①：注册表有条目、agorad 板面该任务已终态 → poll 后条目释放、
+    occupied 递减；轮末 slot-freed 回调按归还数触发（既有 release 槽位
+    回收语义），账本头段终态化（断 _reconcile_ledger 复活循环）。"""
+    client = FakeAgoraClient()
+    client.tasks[TID]["state"] = "closed"
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+    freed = []
+    monitor.attach_slot_callback(freed.append)
+    assert monitor.tasks() == [(7, TID)]  # delivery_monitor 预登记
+
+    monitor.poll_once()
+
+    assert monitor.tasks() == [], "终态条目必须释放，occupied 7→0"
+    assert freed == [1], "轮末 slot-freed 回调携归还数"
+    assert entry(state_path)["agora_status"] == "closed", \
+        "清扫释放必须落账终态头，否则残账逐窗复活已清扫条目"
+
+
+def test_monitor_release_sweep_keeps_running_and_delivery_window_tasks(
+        tmp_path, monkeypatch):
+    """断言②：任务仍 running → 不释放；done 恒不扫——done＋awaiting_
+    external 是交付窗、done＋pending 是轮转在途，提前释放会弃置待推
+    handoff（停止条件所指冲突面）。"""
+    client = FakeAgoraClient()
+    client.tasks[TID]["state"] = "running"
+    client.ack_mode = "down"  # 交付窗任务保持 awaiting_external 不收口
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+    monitor.register(8, "ag-rot")
+    client.tasks["ag-rot"] = {"state": "done", "delivery": {
+        "status": "awaiting_external", "commit": hex40("b")}}
+    monitor.register(9, "ag-gate")
+    client.tasks["ag-gate"] = {"state": "done", "delivery": {
+        "status": "pending"}}
+
+    monitor.poll_once()
+
+    assert monitor.tasks() == [(7, TID), (8, "ag-rot"), (9, "ag-gate")], \
+        "running/交付窗/轮转在途一律不扫"
+    assert monitor._released == 0
+
+
+def test_monitor_release_sweep_catches_up_missed_terminal_after_freeze(
+        tmp_path, monkeypatch):
+    """断言③：daemon 冻结窗错过终态事件（board 不可达，释放未发生）→
+    登记原样保留不误释放；恢复后首轮 poll 补释放。"""
+    client = FreezeWindowClient()
+    client.tasks[TID]["state"] = "closed"
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+
+    monitor.poll_once()  # 冻结窗：board 不可达
+    assert monitor.tasks() == [(7, TID)], "冻结窗内不得误释放"
+    assert any("unreachable" in m for m in journal)
+
+    client.thawed = True
+    monitor.poll_once()  # 恢复首轮：补释放
+    assert monitor.tasks() == []
+
+
+def test_monitor_release_sweep_releases_purged_task_missing_on_board(
+        tmp_path, monkeypatch):
+    """agorad 查询不到的任务（终态后被服务端清理，board 4xx）同样释放
+    ——逐事件路径对该形态只 journal 永不释放（107 判例的结构性缺口，
+    名额虚占至重启）；清扫释放并落账终态头断复活循环。"""
+    client = FakeAgoraClient()
+    client.tasks[TID]["state"] = "closed"
+
+    def purged(tid):
+        raise AgoraRejected(f"任务 {tid} 不在服务面（已清理）")
+
+    client.board = purged
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+
+    monitor.poll_once()
+
+    assert monitor.tasks() == [], "查询不到的任务必须释放，不得虚占"
+    assert entry(state_path)["agora_status"] == "cancelled", \
+        "残账头段终态化，断补登记复活循环"
+    assert any("gone from board" in m for m in journal)
+
+
+def test_monitor_release_sweep_repeats_until_board_truth_moves(
+        tmp_path, monkeypatch):
+    """清扫是复读机不是一次性：终态事件仍不可见（board 停在 running）时
+    每轮复核零动作，事件可见后才释放——兜底不抢跑逐事件路径。"""
+    client = FakeAgoraClient()
+    client.tasks[TID]["state"] = "running"
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+
+    monitor.poll_once()
+    monitor.poll_once()
+    assert monitor.tasks() == [(7, TID)], "板面未终态，清扫不得动作"
+
+    client.tasks[TID]["state"] = "cancelled"
+    monitor.poll_once()
+    assert monitor.tasks() == []
