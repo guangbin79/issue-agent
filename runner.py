@@ -25,15 +25,15 @@ from types import SimpleNamespace
 DEFAULT_TIMEOUT_S = 1800
 
 # ag-af6e1a fix2：Router 决策子进程等待与 worker 回合预算（1800s）解耦：
-# 缺省 180s，ISSUE_AGENT_ROUTER_TIMEOUT_S 覆盖（≥1 整数，坏值回落缺省）。
+# 缺省 1500s，ISSUE_AGENT_ROUTER_TIMEOUT_S 覆盖（≥1 整数，坏值回落缺省）。
 # 超时由 _execute 既有机制处置：subprocess.run kill 子进程并抛 TurnTimeout
 # ——orchestrator _agora_route 既有 defer 重试路径消化，绝不静默空结果。
-DEFAULT_ROUTER_TIMEOUT_S = 180
+DEFAULT_ROUTER_TIMEOUT_S = 1500
 ROUTER_TIMEOUT_ENV = "ISSUE_AGENT_ROUTER_TIMEOUT_S"
 
 
 def router_decision_timeout_s(env=None):
-    """Router 决策子进程等待上限（秒）：缺省 180，env 覆盖，坏值回缺省。"""
+    """Router 决策子进程等待上限（秒）：缺省 1500，env 覆盖，坏值回缺省。"""
     raw = str((os.environ if env is None else env).get(ROUTER_TIMEOUT_ENV, "")
               or "").strip()
     if not raw:

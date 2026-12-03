@@ -4762,11 +4762,11 @@ def _wire_router(tmp_path, monkeypatch, timeout_s=1800):
 
 def test_router_timeout_orchestrator_clamps_injected_router(
         tmp_path, monkeypatch):
-    """注入 Router 决策等待收敛到 Router 预算（180s，非 worker 预算外溢）。"""
+    """注入 Router 决策等待收敛到 Router 预算（1500s，非 worker 预算外溢）。"""
     monkeypatch.delenv(runner.ROUTER_TIMEOUT_ENV, raising=False)
     rt = _wire_router(tmp_path, monkeypatch, timeout_s=1800)
     Harness(tmp_path, monkeypatch, start=False, router=rt, opencode_timeout=1800)
-    assert rt._timeout_s == runner.router_decision_timeout_s() == 180
+    assert rt._timeout_s == runner.router_decision_timeout_s() == 1500
 
     seen = []
     rt._new_session = lambda **kw: seen.append(kw) or _RouterReply(
@@ -4775,7 +4775,7 @@ def test_router_timeout_orchestrator_clamps_injected_router(
     rt.decide(iid=1, event={"kind": "x"},
               issue_context={"title": "t", "body": "b"},
               available_models=["p/m"])
-    assert seen[0]["timeout_s"] == 180, "decide 实际等待参数＝Router 预算"
+    assert seen[0]["timeout_s"] == 1500, "decide 实际等待参数＝Router 预算"
 
 
 def test_router_timeout_env_override_reaches_orchestrator_router(

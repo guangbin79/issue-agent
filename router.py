@@ -24,6 +24,7 @@ orchestrator 映射 blocked 人工处理；任一次完整成功复位计数。
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,7 @@ TITLE_MAX_CHARS = 40
 ROUTER_SESSION_TITLE = "issue-agent router"
 _PLACEHOLDER_RE = re.compile(
     r"\{\{(IID|EVENT|ISSUE_CONTEXT|AVAILABLE_MODELS)\}\}")
+ROUTER_CIRCUIT_PROBE_COOLDOWN_S = 600  # 断路半开自愈：冷却窗满放行探测（ag-214b89）
 
 
 class RouterDecisionError(RuntimeError):
@@ -172,12 +174,15 @@ class SemanticRouter:
         self._lock = threading.Lock()  # decide 串行（限流）
         self._answer_lock = threading.Lock()  # answer 与 decide 互不阻塞
         self._failures = 0
+        self._last_failure_at = None
 
     def _check_open(self):
         if self._failures >= self._max_failures:
-            raise RouterCircuitOpen(
-                f"router circuit open: {self._failures} consecutive failures "
-                f">= {self._max_failures}")
+            since = time.monotonic() - (self._last_failure_at or 0.0)
+            if since < ROUTER_CIRCUIT_PROBE_COOLDOWN_S:
+                raise RouterCircuitOpen(
+                    f"router circuit open: {self._failures} consecutive "
+                    f"failures >= {self._max_failures}")
 
     def _roundtrip(self, message, *, title, on_success):
         """断路计数内的一次新会话往返＋结果验收；异常计连败后原样上抛。"""
@@ -190,6 +195,7 @@ class SemanticRouter:
             outcome = on_success(result.reply_text)
         except Exception:
             self._failures += 1
+            self._last_failure_at = time.monotonic()
             raise
         self._failures = 0
         return outcome

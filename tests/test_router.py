@@ -374,6 +374,49 @@ def test_router_runner_failure_counts_toward_circuit(tmp_path):
                       available_models=MODELS)
 
 
+def _tripped_router(tmp_path, tail):
+    fake = FakeRouterRunner([router_mod.RouterDecisionError("bad json")] * 3 + tail)
+    router = make_router(tmp_path, fake)
+    for _ in range(3):
+        with pytest.raises(router_mod.RouterDecisionError):
+            router.decide(iid=7, event=EVENT, issue_context=CONTEXT,
+                          available_models=MODELS)
+    return router, fake
+
+
+def test_router_circuit_probe_blocked_within_cooldown(tmp_path):
+    """①冷却窗内开路依旧：抛 RouterCircuitOpen，不发新会话不消费结果。"""
+    router, fake = _tripped_router(tmp_path, [turn("ses_r4", decision_json())])
+    with pytest.raises(router_mod.RouterCircuitOpen):
+        router.decide(iid=7, event=EVENT, issue_context=CONTEXT,
+                      available_models=MODELS)
+    assert (len(fake.new_calls), len(fake.results)) == (3, 1)
+
+
+@pytest.mark.parametrize("probe,reset", [
+    pytest.param([turn("ses_p", decision_json())], True, id="reset"),
+    pytest.param([router_mod.RouterDecisionError("probe bad json"),
+                  turn("ses_r", decision_json())], False, id="rearm"),
+])
+def test_router_circuit_probe_after_cooldown(tmp_path, probe, reset):
+    """②冷却过期放行探测成功复位（new_calls+1、_failures==0）；
+    ③探测失败重新武装：紧接抛 CircuitOpen、成功结果不消费。"""
+    router, fake = _tripped_router(tmp_path, probe)
+    router._last_failure_at = time.monotonic() - 3600  # 远超冷却窗
+    if reset:
+        router.decide(iid=7, event=EVENT, issue_context=CONTEXT,
+                      available_models=MODELS)
+        assert (len(fake.new_calls), router._failures) == (4, 0)
+    else:
+        with pytest.raises(router_mod.RouterDecisionError):
+            router.decide(iid=7, event=EVENT, issue_context=CONTEXT,
+                          available_models=MODELS)  # 放行探测，探测失败
+        with pytest.raises(router_mod.RouterCircuitOpen):
+            router.decide(iid=7, event=EVENT, issue_context=CONTEXT,
+                          available_models=MODELS)  # 重新武装后立即再拒
+        assert (len(fake.new_calls), len(fake.results)) == (4, 1)
+
+
 # --- 发牌隔离与 Router 自身模型 ----------------------------------------------
 
 
