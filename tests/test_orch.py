@@ -2940,10 +2940,12 @@ def test_run_turn_returns_after_dispatch_and_releases_issue_lock(
         h.orch.stop()
 
 
-def test_out_of_band_round_gets_base_exempt_and_plain_verify(
+def test_out_of_band_round_gets_base_exempt_and_zero_commit_verify(
         tmp_path, monkeypatch):
-    """F107 base-red 探针适配：out_of_band 零提交轮在 repo 上无判别
-    谓词（结论文本即交付物）——上送派发方豁免旗，verify 仍是实例门。"""
+    """ag-e5d62a：out_of_band 零提交轮 verify＝零提交断言（起点 tip 锚，
+    rev-list --count 恰为 0）——实例门不再跑（零提交单白付 6-7 分钟门税，
+    账本 13 张）；豁免旗传法不变（F107 base 探针跳过：断言在 base 恒绿
+    无判别力，跑探针必被拒收）。"""
     client = FakeAgoraClient()
     router_ = FakeRouter(
         agora_decision(deliverable_hint="out_of_band"))
@@ -2955,7 +2957,12 @@ def test_out_of_band_round_gets_base_exempt_and_plain_verify(
         assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
         call = client.create_calls[0]
         assert call["deliverable"] == "out_of_band"
-        assert call["verify_cmd"] == h.orch.verify_command
+        tip = "0" * 40  # fake_ensure_fix_branch 的返回＝起点锚点
+        assert call["verify_cmd"] == (
+            f'test "$(git rev-list --count {tip}..HEAD)" -eq 0'), \
+            "只读轮验收＝零提交断言（起点 tip 锚）"
+        assert h.orch.verify_command not in call["verify_cmd"], \
+            "实例门不再跑"
         assert call["verify_base_exempt"] is True
     finally:
         h.orch.stop()
@@ -3287,6 +3294,26 @@ def test_long_goal_spilled_to_wiki_spec_page_with_short_pointer(
         assert "wiki_read" in goal, "指针必须指引先读规格页"
         assert "F160" in goal and "post(kind=note)" in goal
         assert "验收口径" in goal
+        assert client.dispatch_calls == ["ag-123"], "派发照常"
+    finally:
+        h.orch.stop()
+
+
+def test_spilled_goal_pointer_carries_audit_evidence_hint(
+        tmp_path, monkeypatch):
+    """ag-e5d62a：溢写短指针同样携带门审证据要求（复杂任务恰是溢写轮
+    高发人群）——与 worker 契约同口径：评审环＋.review-loop/＋逐文件。"""
+    monkeypatch.setattr(orchestrator, "GOAL_SPEC_SPILL_CHARS", 100)
+    long_goal = "需求分析：修 X。" + "断言清单逐条很长；" * 30
+    client = FakeAgoraClient()
+    router_ = FakeRouter(agora_decision(goal=long_goal))
+    h = agora_harness(tmp_path, monkeypatch, client=client, router_=router_)
+    try:
+        h.listener.queue.put(issue_open_event(iid=7))
+        assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
+        goal = client.create_calls[0]["goal"]
+        assert ".review-loop/" in goal, "短指针须携带门审证据提示"
+        assert "逐文件" in goal, "证据口径：逐文件提及改动文件"
         assert client.dispatch_calls == ["ag-123"], "派发照常"
     finally:
         h.orch.stop()

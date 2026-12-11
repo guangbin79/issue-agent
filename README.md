@@ -121,6 +121,17 @@ daemon 不再本地拉起 opencode worker，而是经**持久语义 Router** 分
   （align-rewrite，journal 一行）；真分叉（旧链有提交丢失）不 force，
   仍走上面的换基重排链路——worker 永不获 force 权。
   默认分支仍只能由**人工 PR** 合并——机器人从不持有合并权。
+- **目标门拆分门槛＋只读轮零提交验收（ag-e5d62a）**：Router 目标门第三查
+  量化为「拆分门槛」——需求含 ≥3 个可独立验收子功能、预计触及 ≥3 模块或
+  >8 文件、需「先重构再实现」两段工作，命中任一条即「建议拆分」不整单
+  dispatch；每份 dispatch goal 携预算（文件数/行数/时长）与停手规则（明显
+  超预算即 post(kind=question) 建议拆分）；worker 契约与长 goal 溢写短指针
+  均写明门审证据要求——done 前跑评审环、`.review-loop/` 下留过程文件、
+  证据逐文件提及每个改动文件（与 `agora-review-audit` 机械核对同口径）。
+  只读轮（`deliverable_hint="out_of_band"`）验收改为**零提交断言**
+  （`git rev-list --count <起点tip>..HEAD` 恰为 0，秒级），实例门不再在
+  零提交单上空跑；豁免旗 `verify_base_exempt` 传法不变（F107 base 探针
+  跳过——断言在 base 恒绿无判别力）。
 - **行为变化（相对 legacy）**：
   - **持久 Router 替代旧 worker session 连续性**：每回合一任务、新 worker
     会话（上下文干净无历史腐化）；跨轮记忆经 issue Thread＋worker 报告末行

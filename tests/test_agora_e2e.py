@@ -65,16 +65,24 @@ from api import GitLabClient
 from router import RouterDecision
 
 PKG_DIR = Path(__file__).resolve().parent.parent
-AGORAD_SRC = Path("/home/guangbin/opencode-agora")
-if not AGORAD_SRC.is_dir():
-    pytest.skip("agorad source not available at "
-                f"{AGORAD_SRC} (real-instance e2e)", allow_module_level=True)
-
+# agorad 源检出候选（首选新代 opencode-agora；检出在但代际不符＝同缺席
+# 处理——以 e2e 实际依赖的符号探测，import 失败降级 skip，ag-e5d62a）
+_AGORAD_CANDIDATES = (Path("/home/guangbin/opencode-agora"),
+                      Path("/home/guangbin/agents-agora"))
+AGORAD_SRC = next((p for p in _AGORAD_CANDIDATES if p.is_dir()), None)
+if AGORAD_SRC is not None:
+    sys.path.insert(0, str(AGORAD_SRC))
+    try:
+        from agorad.main import assemble  # noqa: E402 -- 探测＝兼容判据
+        from agorad.transport.httpd import make_server  # noqa: E402
+    except ImportError:
+        AGORAD_SRC = None
+if AGORAD_SRC is None:
+    pytest.skip("agorad source (assemble/transport.httpd) not available in "
+                f"{list(map(str, _AGORAD_CANDIDATES))} (real-instance e2e)",
+                allow_module_level=True)
 # agorad 包（真实服务实例源码）；stub_opencode 以文件路径直载——pytest 把本
 # 仓 tests/ 也注册为包名 tests，同名包注入会撞车。
-sys.path.insert(0, str(AGORAD_SRC))
-from agorad.main import assemble  # noqa: E402
-from agorad.transport.httpd import make_server  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "agora_e2e_stub_opencode", AGORAD_SRC / "tests" / "stub_opencode.py")
@@ -222,13 +230,17 @@ class FakeGitea:
 
 class ScriptedRouter:
     """SemanticRouter 替身：恒返回同一 dispatch 决策（goal 契约含沉淀/坑位/
-    Issue trailer——断言面在 agorad 建单行上核对原文入账）。"""
+    Issue trailer——断言面在 agorad 建单行上核对原文入账）。decision 可注入
+    （ag-e5d62a：out_of_band 只读轮场景），缺省＝代码修复类。"""
 
-    def __init__(self):
+    def __init__(self, decision=None):
         self.calls = 0
+        self._decision = decision
 
     def decide(self, *, iid, event, issue_context, available_models):
         self.calls += 1
+        if self._decision is not None:
+            return self._decision
         return RouterDecision(
             action="dispatch", title="e2e scripted",
             goal=ROUTER_GOAL.replace("issue#7", f"issue#{iid}"),
@@ -533,6 +545,33 @@ def test_full_chain_delivers_and_comments(env):
     assert report_notes, f"最终报告必须回评 Gitea：{env.gitea.posts}"
     assert "坑位：tests/fake_data.py 是生成器替身，勿手改" in report_notes[-1]
     assert env.entry(7)["agora_status"] == "closed/delivered"
+
+
+# --- 场景 1b：out_of_band 只读轮＝零提交断言验收＋豁免旗 ----------------------
+
+
+def test_out_of_band_round_verifies_zero_commits_with_exempt_flag(env):
+    """ag-e5d62a：只读轮（deliverable_hint=out_of_band）验收＝零提交断言
+    （起点 tip 锚，rev-list --count 恰为 0），实例门不再跑；建单请求带
+    豁免旗（F107 base 探针跳过——断言在 base 恒绿无判别力）。"""
+    env.router = ScriptedRouter(decision=RouterDecision(
+        action="dispatch", title="e2e readonly",
+        goal="只读验证类：进仓勘察下结论，零提交，结论经汇报回填。\n"
+             "Issue: #9",
+        model=WORKER_MODEL, deliverable_hint="out_of_band",
+        reason="e2e scripted", raw={}))
+    env.start_orchestrator()
+    env.open_issue(9)
+    wait_until(lambda: env.turn_done(9), what="out_of_band 回合建单收尾",
+               timeout=env.turn_wait_s)
+    tid = env.entry(9)["agora_task_id"]
+    row = env.agorad.row(tid)
+    assert row["deliverable"] == "out_of_band"
+    assert row["verify"]["cmd"] == (
+        f'test "$(git rev-list --count {env.base_sha}..HEAD)" -eq 0'), \
+        "只读轮验收＝零提交断言（起点 tip 锚）"
+    assert "fix.txt" not in row["verify"]["cmd"], "实例门不再跑"
+    assert row["verify_base_exempt"] is True, "建单请求携带豁免旗"
 
 
 # --- 场景 2：non_ff 换基重排 ------------------------------------------------------

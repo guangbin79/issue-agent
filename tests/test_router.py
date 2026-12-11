@@ -552,6 +552,28 @@ def test_template_carries_f160_progress_visibility_contract():
     assert "禁" in text and "静默" in text
 
 
+def test_template_carries_split_threshold_and_budget_stop():
+    """ag-e5d62a：目标门第三查量化——「拆分门槛」小节给出 Router 能直接
+    套用的可判读触发条件（≥3 条）＋goal 契约预算停手条款。"""
+    text = _template_text()
+    assert "拆分门槛" in text
+    assert "3 个" in text, "可判读阈值：≥3 个可独立验收子功能"
+    assert "8 个" in text, "可判读阈值：>8 个文件"
+    assert "先重构再实现" in text, "两段工作（先重构再实现）触发拆分"
+    assert "预算" in text and "停手" in text, "预算与停手条款必须成对"
+    assert "post(kind=question)" in text, "超预算停手出口＝question 建议拆分"
+
+
+def test_template_carries_gate_audit_evidence_clause():
+    """ag-e5d62a：worker 契约写明门审对证据的要求——口径与
+    agora-review-audit 机械检查项一致（done 前评审环＋.review-loop/ 过程
+    文件＋证据逐文件提及每个改动文件）。"""
+    text = _template_text()
+    assert "评审环" in text
+    assert ".review-loop/" in text
+    assert "逐文件" in text
+
+
 def test_template_carries_goal_gate_before_routing():
     """goal-gate 路由层前置闸：门节必须位于 action 分流判据之前；
     任一查不过 → action=question，reason 前缀三锚（无法达成/需明确

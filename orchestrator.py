@@ -1374,6 +1374,9 @@ class Orchestrator:
             "禁止自行 push、禁止动共享分支。\n"
             "验收口径：任务页登记的 verify 命令必须绿灯；规格页断言清单"
             "逐条给出 pass/fail＋证据一行。\n"
+            "门审证据：done 前跑评审环，`.review-loop/` 下留评审过程文件，"
+            "证据须逐文件提及每个改动文件（文件名或词干）——缺证据或缺"
+            "覆盖会被门审打回重跑评审环。\n"
             f"提交信息含 trailer `Issue: #{int(iid)}`。\n"
             "worker 契约（F160）：里程碑（开工、关键节点完成、受阻或转向）"
             "一律 post(kind=note) 一句话汇报；收到 nudge 后必须 post 自检"
@@ -1817,15 +1820,17 @@ class Orchestrator:
         ag-6bd209/ag-c02f63：实例 verify 在任务起点 base 上必绿，全形态
         撞探针死循环）。提交产出轮＝冻结起点锚点＋实例门组合——探针在
         base 上零新提交必红（test 短路不跑门），done 上有提交才跑全量
-        实例门。out_of_band 零提交轮在 repo 上无判别谓词（结论文本即
-        交付物），交豁免旗（payload 侧 verify_base_exempt）。验收命令
-        仍只出自实例可信配置＋起点 sha，Router 七键硬过滤不变。锚点取
-        ensure_fix_branch 对账后的本地 tip；本地与远端真分叉时 env 的
-        远端 tip 可能领先锚点致探针假绿——该形态由 F107 拒信人工处置，
-        不在此自动对齐。
+        实例门。out_of_band 零提交轮＝零提交断言（起点 tip 锚，
+        rev-list --count 恰为 0——ag-e5d62a：实例门在零提交单上 6-7
+        分钟纯门税，13 张账本在案；秒级断言即收口），交豁免旗（payload
+        侧 verify_base_exempt——断言在 base 恒绿无判别力，F107 探针必
+        拒收，跳过）。验收命令仍只出自实例可信配置＋起点 sha，Router
+        七键硬过滤不变。锚点取 ensure_fix_branch 对账后的本地 tip；本地
+        与远端真分叉时 env 的远端 tip 可能领先锚点致探针假绿——该形态
+        由 F107 拒信人工处置，不在此自动对齐。
         """
         if decision.deliverable_hint == "out_of_band":
-            return self.verify_command
+            return f'test "$(git rev-list --count {branch_tip}..HEAD)" -eq 0'
         return (f'test "$(git rev-list --count {branch_tip}..HEAD)"'
                 f' -ge 1 && {self.verify_command}')
 
