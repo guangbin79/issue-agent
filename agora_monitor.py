@@ -12,8 +12,7 @@ pre-delivery 不自动重派不弹回 worker（ag-8d6a70：未进交付段的 bl
 从未推送，不误报 push_failed(None)）。
 
 Task 5：
-- 汇报管线：message_pull（F160 二段⑦；4.0.0＝message.list 键集水位面，
-  重启全量重放——监视器以持久 sequence 高水位对重放幂等）整批先原子
+- 汇报管线：message_pull（F160 二段⑦：v2 面 /check_mail）整批先原子
   落盘 state_path+".agora-mail.json" 再按 tid 分发处理（服务端「拉取即
   送达无 ack」——读后崩溃重放未处理批次，处理完成才标记）；单飞＋
   节流＋AgoraUnavailable 容忍（见 _drain_mail）；worker note 持久化为
@@ -40,10 +39,9 @@ ag-52d0d3（2026-11-23）：verify 机械失败自愈——agorad 判
 verify_infra_failed/verify_dead 后任务驻留 done＋kind=result mail 通知
 派发方，此前无消费分支（ag-aa8798 rc=137 死锁 13 小时，人工 root
 reverify 才解锁）；现消费该类 mail（文案特征锚定 gate.py 下发文案），
-board 核对 done 驻留（完成流程不在飞——正源 workflow 运行记录，读不
-到退回重验兜底；非 awaiting_external）后登记 ≥5 分钟延迟复查（持久
-sidecar），下轮 sweep 复查仍驻留则以 dispatcher 凭据 reverify 重排
-——每任务上限 2 次（计数重启不丢），超限走 issue 报警评论。
+board 核对 done 驻留（非 in_gate、非 awaiting_external）后登记 ≥5 分钟
+延迟复查（持久 sidecar），下轮 sweep 复查仍驻留则以 dispatcher 凭据
+reverify 重排——每任务上限 2 次（计数重启不丢），超限走 issue 报警评论。
 
 ag-bc079b（2026-12-02）：注册残留对账清扫——poll 每轮收尾按 board 真态
 复核全部在案 tid：已终态（_TERMINAL_STATES）走既有终态收口、已被服务端
@@ -114,9 +112,8 @@ DEFAULT_STALL_TIMEOUT_S = 1800
 STALL_NUDGE_TEXT = (
     "任务未终局：继续作业或 post(done/question)；若活已完成，快速核验后"
     "重报 done")
-# 阶梯只作用于本 daemon 自建的 external/out_of_band 任务（4.0.0 行里
-# deliverable 在 delivery 键下，缺键＝agora 服务面内部合并任务，不归本
-# 监视器管）。
+# 阶梯只作用于本 daemon 自建的 external/out_of_band 任务（deliverable
+# 恒在键，None＝agora 服务面内部合并任务，不归本监视器管）。
 _STALL_DELIVERABLES = ("external_branch", "out_of_band")
 
 # ag-da7410 D：重派下行上下文（面板「重试」与 C 档自动重派共用）——
@@ -275,8 +272,8 @@ class AgoraMonitor:
         self._stuck_note_rounds = max(0, int(stuck_note_rounds))
         self._stuck_await_s = max(0, int(stuck_await_s))
         # F160 二段⑦：收件拉取节流（秒；0＝每轮 drain 都拉——测试缺省），
-        # daemon 生产接线给 30；单飞锁防并发 drain 重入（并发拉取交错处
-        # 理会让先完成的高批先落水位、迟到的低批被误跳——单飞保序）
+        # daemon 生产接线给 30；单飞锁防并发 drain 重入（v3 /check_mail
+        # 游标语义下双拉会把消息分箱，谁也见不到全集）
         self._mail_pull_min_s = max(0, int(mail_pull_min_interval))
         self._mail_pull_lock = threading.Lock()
         self._mail_pull_last = 0.0
@@ -601,8 +598,7 @@ class AgoraMonitor:
         # 其余（pending/integrating 与未到 done 的运行态）：本轮无动作——
         # running 且零板面活动超阈值时走僵态阶梯（ag-da7410 C）
         if task_state == "running" \
-                and (task.get("delivery") or {}).get("deliverable") \
-                in _STALL_DELIVERABLES:
+                and task.get("deliverable") in _STALL_DELIVERABLES:
             self._stall_ladder(iid, tid, task)
 
     # ---- 注册残留对账清扫（ag-bc079b）----
@@ -994,24 +990,13 @@ class AgoraMonitor:
 
     # ---- verify 机械失败自愈（ag-52d0d3）----
 
-    def _verify_infra_stuck(self, tid, task) -> bool:
-        """board 单任务核对：done 驻留 ∧ 完成流程不在飞 ∧ 非外部交付稳态
-        （awaiting_external 驻留是设计内稳态，处置动词是 task_deliver）。
-        在飞判定走正源（客户端读完成流程运行，验收门一跑十几分钟——4.0.0
-        的行没有驻留键，恒假正源会把几乎每个在门任务误判驻留）；正源读
-        不到时退回兜底：视作驻留照常重验，真在门则服务端回 state_conflict
-        （AgoraRejected，消费登记——他方已处置口径）。"""
-        if task.get("state") != "done":
-            return False
-        if (task.get("delivery") or {}).get("status") == "awaiting_external":
-            return False
-        try:
-            return not self._client.completion_in_gate(tid)
-        except (AgoraUnavailable, AgoraRejected, AgoraProtocolError) as exc:
-            self._journal(f"agora-monitor: task {tid} completion workflow "
-                          f"read failed, deferring to reverify backstop: "
-                          f"{exc}")
-            return True
+    @staticmethod
+    def _verify_infra_stuck(task) -> bool:
+        """board 单任务核对：done 驻留 ∧ 非 in_gate ∧ 非外部交付稳态
+        （awaiting_external 驻留是设计内稳态，处置动词是 task_deliver）。"""
+        return (task.get("state") == "done" and not task.get("in_gate")
+                and (task.get("delivery") or {}).get("status")
+                != "awaiting_external")
 
     def _verify_requeue_register(self, iid, tid):
         """verify 机械失败 mail 消费主分支：预算内登记延迟复查（≥5 分钟，
@@ -1079,8 +1064,8 @@ class AgoraMonitor:
                 self._journal(f"agora-monitor: recheck board read for {tid} "
                               f"transient, retry next sweep: {exc}")
                 continue
-            if not self._verify_infra_stuck(tid, task):
-                # 他方已处置（在门/重排/交付推进）：登记消费，计数保留
+            if not self._verify_infra_stuck(task):
+                # 他方已处置（in_gate/重排/交付推进）：登记消费，计数保留
                 self._journal(f"agora-monitor: issue#{row.get('iid')} task "
                               f"{tid} moved on recheck; registration dropped")
                 self._reverify_row_consume(store, tid)
@@ -1590,12 +1575,11 @@ class AgoraMonitor:
         批次（读后崩溃不丢消息、不吞其他任务消息）。
 
         单飞：整段（重放＋拉取＋处理）持非阻塞锁，并发 drain 不合流
-        直接跳过本轮——并发拉取两批交错处理时，先完成的高批先落水位，
-        迟到的低批会被高水位误跳（丢消息），单飞保序。节流：距上次成
-        功拉取不足 mail_pull_min_interval 秒时只重放本地 pending、不发
-        网络请求（板面对账照常按 poll 轮跑，收件拉取独立降频）。拉取
-        失败（不可达/被拒/协议错）journal 后下一轮天然重试，不推进节
-        流钟。"""
+        直接跳过本轮——v3 /check_mail 游标语义下双拉会把消息分箱到两
+        次调用，谁也见不到全集。节流：距上次成功拉取不足
+        mail_pull_min_interval 秒时只重放本地 pending、不发网络请求
+        （板面对账照常按 poll 轮跑，收件拉取独立降频）。拉取失败
+        （不可达/被拒/协议错）journal 后下一轮天然重试，不推进节流钟。"""
         if self._state_path is None:
             return
         if not self._mail_pull_lock.acquire(blocking=False):
@@ -1626,7 +1610,8 @@ class AgoraMonitor:
             self._mail_pull_last = now
             if batch:
                 try:
-                    self._mail_store_write(batch, self._mail_seq_load())
+                    state.write_json_atomic(self._mail_path(),
+                                            {"pending": list(batch)})
                 except OSError as exc:
                     # B 册裁定：拉取即送达无 ack——预落盘失败也不得整批
                     # 丢弃；就地处理，渐进推进面各自落盘能保多少保多少
@@ -1652,51 +1637,12 @@ class AgoraMonitor:
             return []
         return [m for m in pending if isinstance(m, dict)]
 
-    def _mail_seq_load(self) -> int:
-        """已处理消息的 sequence 高水位（sidecar 持久，跨重启）。4.0.0 收
-        件是 message.list 键集水位面——客户端水位进程内、重启归零全量重
-        放；监视器以本高水位对重放幂等（已处理行直接跳过，worker 的提
-        问/回答不重复发评论）。缺键/坏值＝0（旧档兼容）。"""
-        try:
-            raw = json.loads(
-                Path(self._mail_path()).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return 0
-        upto = raw.get("processed_upto") if isinstance(raw, dict) else None
-        return upto if isinstance(upto, int) and not isinstance(upto, bool) \
-            else 0
-
-    def _mail_store_write(self, pending, processed_upto) -> None:
-        state.write_json_atomic(self._mail_path(),
-                                {"pending": list(pending),
-                                 "processed_upto": int(processed_upto)})
-
-    @staticmethod
-    def _mail_seq(message):
-        """行序：int sequence；数字串容忍（旧 sidecar 档案）；其余
-        （None/非数字串）＝毒形行（丢弃口径：消费不重放，见
-        _process_batch）。bool 是 int 子类，排除。"""
-        seq = message.get("id")
-        if isinstance(seq, bool):
-            return None
-        if isinstance(seq, int):
-            return seq
-        try:
-            return int(str(seq))
-        except (TypeError, ValueError):
-            return None
-
     def _process_batch(self, messages):
         """逐条处理并逐条推进 pending 标记：瞬态失败（_MailDeferred）停
         止推进留待重放；确定性异常只 journal 不吞批次（毒消息不得无限
-        重放，也不得拖垮同批其他任务的消息）。重启重放幂等（4.0.0 全量
-        重放面）：sequence ≤ 持久高水位的已处理行直接跳过（worker 提问/
-        回答不重复发评论）；无整数 sequence 的毒形行按丢弃口径消费
-        （journal 一行，不重放——note 有 note_id 新鲜度、result 有看板
-        权威，唯独裸行会在每轮重放里反复炸）。F160 二段⑦起 question
+        重放，也不得拖垮同批其他任务的消息）。F160 二段⑦起 question
         呈面零 LLM 成本，无每轮答复预算（旧 B-4 上限随答复回路退役）。"""
         remaining = list(messages)
-        high = self._mail_seq_load()
         for message in messages:
             if not isinstance(message, dict):
                 # ocr R1 #5：非对象毒元素在此丢弃——except 处理器自身的
@@ -1704,11 +1650,6 @@ class AgoraMonitor:
                 self._journal(f"agora-monitor: non-object mail message "
                               f"dropped: {message!r}")
             else:
-                seq = self._mail_seq(message)
-                if seq is not None and seq <= high:
-                    remaining = remaining[1:]
-                    self._mail_store_write(remaining, high)
-                    continue  # 重启重放的已处理行：高水位幂等跳过并出 pending
                 try:
                     self._process_message(message)
                 except _MailDeferred as exc:
@@ -1719,15 +1660,9 @@ class AgoraMonitor:
                     self._journal(f"agora-monitor: mail message "
                                   f"{message.get('id')!r} processing failed: "
                                   f"{exc!r}")
-                if seq is None:
-                    # 毒形行丢弃口径：消费不重放（本条已出口，高水位不动）
-                    self._journal(f"agora-monitor: mail message without "
-                                  f"integer sequence dropped (poison): "
-                                  f"{message.get('id')!r}")
-                else:
-                    high = seq  # 本条已收口（含确定性失败消费），水位前移
             remaining = remaining[1:]
-            self._mail_store_write(remaining, high)
+            state.write_json_atomic(self._mail_path(),
+                                    {"pending": remaining})
 
     def _process_message(self, message):
         tid = message.get("task")
@@ -1902,7 +1837,7 @@ class AgoraMonitor:
             # ag-52d0d3：verify 机械失败类驻留 done——轮询面对该形态无
             # 消费分支（ag-aa8798 死锁判例），唯一自愈入口在此
             if _is_verify_infra_mail(body) \
-                    and self._verify_infra_stuck(tid, task):
+                    and self._verify_infra_stuck(task):
                 self._verify_requeue_register(iid, tid)
             return  # 非 terminal（如 blocked 迁移本身）：轮询面已覆盖
         try:

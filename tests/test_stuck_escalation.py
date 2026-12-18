@@ -81,7 +81,7 @@ def rulings_of(state_path):
 def running_task():
     client = FakeAgoraClient()
     client.tasks[TID] = {"state": "running",
-                         "delivery": {"deliverable": "external_branch"},
+                         "deliverable": "external_branch", "delivery": {},
                          "created": 0.0, "last_seen": 0.0}
     return client
 

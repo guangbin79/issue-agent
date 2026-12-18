@@ -215,18 +215,8 @@ execution_mode=agora 把本实例的 worker 面交给同机已部署的 agora �
 
 ### 部署前置清单（逐项核对）
 
-1. **agorad 4.0.0 实例已在跑**：目标 `AGORA_HOME` 下 `.agora/service.json`（恰七键含 url/port，backend=="v4"）与 `.agora/root.json`（恰五键 descriptor，token_file 指向 0600 牌文件——零 token 明文）就位（agents-agora 4.0.0；含 external_branch 交付、幂等建单、多实例隔离——同仓协作的旧版本实例须先全部升级）。自检（API v4 信封、Bearer 头）：
-
-   ```bash
-   TOKEN_FILE=$(python3 -c 'import json,os; print(json.load(open(os.environ["AGORA_HOME"]+"/.agora/root.json"))["token_file"])')
-   curl -s -X POST -H "Authorization: Bearer $(cat "$AGORA_HOME/$TOKEN_FILE")" \
-     -H "Content-Type: application/json" \
-     -d '{"request_id":"rq-deploy-check","params":{}}' \
-     http://127.0.0.1:<port>/api/v4/system/status
-   ```
-
-   应 200 且 `result.api_version` 为 4.x；**名单里含 router_model 才启用 agora 模式**——`result.models` 缺席或 `value` 不含 router_model 时先解决上游供给，不要启用（issue 会停在待派发并日志点名「服务未给模型名单」，绝不降级 legacy）。
-2. **router_model 已定**：`providerID/modelID` 全名，且出现在 system/status 的可用模型清单里（Router 自身的模型；worker 模型由 Router 逐任务决策）。
+1. **agorad 实例已在跑**：目标 `AGORA_HOME` 下 `.agora/service.json`（port）与 `.agora/root.token` 就位（agorad F94–F103 及以后版本；含 external_branch 交付、client_key 幂等建单、多实例隔离——同仓协作的旧版本实例须先全部升级）。自检：`curl -s -X POST -H "X-Agora-Token: $(cat $AGORA_HOME/.agora/root.token)" -d '{}' http://127.0.0.1:<port>/doctor` 应 200 且 models 清单含 router_model。
+2. **router_model 已定**：`providerID/modelID` 全名，且出现在 doctor 的可用模型清单里（Router 自身的模型；worker 模型由 Router 逐任务决策）。
 3. **verify_command 非空且可信**：agora 模式强校验——验收命令只能来自实例配置（`.issue-agent.json` 的 verify_command），不得由 issue 文本或 LLM 生成。
 4. **Gitea PAT 权限同 legacy**（issue 读写＋仓库推送）；PAT 仍只留 issue-agent，agora 侧零 PAT。
 5. **默认分支保护已开**：机器人仍零合并权，人工 PR 是唯一入默认分支路径。

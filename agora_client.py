@@ -625,35 +625,6 @@ class AgoraClient:
                             {"task_id": tid, "expected_version": version},
                             mutation=True)
 
-    def completion_in_gate(self, tid) -> bool:
-        """完成流程是否在飞（in_gate 正源，agorad completion_gate.in_gate
-        同口径：done 前提由调用方核对，这里只判运行记录）——workflow.list
-        按 name=completion＋在飞 state 逐态翻页（服务端 list 无 task_id
-        过滤，行 task_id 客户端过滤）。任一在飞 run 属本任务＝True。
-        读失败原样上抛三分类（调用方定夺兜底，不吞）。"""
-        for state in ("pending", "running", "waiting"):
-            page_token = None
-            for _page in range(100):  # 页数帽：分页环病按协议错收口
-                params = {"name": "completion", "state": state, "limit": 50}
-                if page_token is not None:
-                    params["page_token"] = page_token
-                page = self._action("workflow", "list", params)
-                items = page.get("items") if isinstance(page, dict) else None
-                if not isinstance(items, list):
-                    raise AgoraProtocolError(
-                        "/api/v4/workflow/list -> 200 response missing "
-                        "items list")
-                for row in items:
-                    if isinstance(row, dict) and row.get("task_id") == tid:
-                        return True
-                page_token = page.get("next_page_token")
-                if not page_token:
-                    break
-            else:
-                raise AgoraProtocolError(
-                    "/api/v4/workflow/list -> pagination did not terminate")
-        return False
-
     def post(self, tid, kind, body) -> None:
         self._action("message", "create",
                      {"channel": "task", "kind": kind, "body": body,

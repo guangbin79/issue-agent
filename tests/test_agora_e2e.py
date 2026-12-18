@@ -321,14 +321,9 @@ class AgoradInstance:
                 str(self.home / "state" / "gate-artifacts"), keep=50)
             host = ProductionCompletionHost(
                 self.gitx, sink, AmbientNotifier(), verify_timeout=120)
-            # 健康上游供 models（4.0.0 移植第二单起：空名单＝上游未就绪，
-            # orchestrator 保留待派发不派工——e2e 模拟就绪面，名单含
-            # worker/router 模型）
             self.stack = V4Stack(str(self.home), host=host,
                                  oc=Oc(self.stub.base_url, None),
-                                 gitx=self.gitx,
-                                 status_provider=lambda: {
-                                     "models": [WORKER_MODEL]})
+                                 gitx=self.gitx)
             # 组合根迟绑（生产 main 同款）：gate UoW join 要求同一 GitStore
             # 实例；sessions/gate_resources 同批回填
             host.store = self.stack.store

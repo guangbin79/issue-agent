@@ -1765,17 +1765,6 @@ class Orchestrator:
             try:
                 available_models = router.available_models_from_doctor(
                     self.agora_client.doctor())
-                if not available_models:
-                    # 4.0.0 生产缺口（上游另单）：服务不带 models——空名单
-                    # 时打模型必被校验拒、白烧一次往返并计入断路，操作者
-                    # 只会看到「路由连续失败已断路」看不出根因。不打模型、
-                    # 不计断路：记日志点名根因并保留待派发，等上游补名单。
-                    self._journal(
-                        f"turn: issue#{iid} 服务未给模型名单（doctor 未带 "
-                        "models）——等上游；kept pending")
-                    entry["agora_pending"] = True
-                    state.save_state(self.state_path, ledger)
-                    return None
                 if self.worker_providers:
                     # ag-387bf2：kimi 等非通道 provider 不给 Router——
                     # 过滤后空表是合法安全态（dispatch 决策被拒 → defer）。
