@@ -241,6 +241,8 @@ class FakeAgoraClient:
         self.task_updates = []   # task_update 记账（ag-fb9e5a 提案执行回路）
         self.task_update_error = None
         self.check_mail_calls = 0
+        self.gate_runs = set()   # 完成流程在飞任务集（in_gate 正源替身）
+        self.gate_error = None   # 完成流程读失败注入（重验兜底路径）
         # ag-da7410 C：僵态阶梯面——task_nudge/dispatch 记账
         self.nudges = []
         self.dispatch_calls = []
@@ -285,6 +287,12 @@ class FakeAgoraClient:
     def reverify(self, tid):
         self.reverify_calls.append(tid)
         return {"ok": True, "requeued": True}
+
+    def completion_in_gate(self, tid):
+        """in_gate 正源替身（agorad completion_gate.in_gate 同语义）。"""
+        if self.gate_error is not None:
+            raise self.gate_error
+        return tid in self.gate_runs
 
     def board(self, tid):
         self.board_calls.append(tid)
@@ -1697,11 +1705,13 @@ def test_mail_pull_throttled_within_interval_replays_pending_only(
     monitor.poll_once()
     assert client.check_mail_calls == 1
 
-    # 节流窗内：pending 重放照常（answer 回评上墙），但不发拉取
+    # 节流窗内：pending 重放照常（answer 回评上墙），但不发拉取。
+    # 行序沿 wire 单调：pending 的 33 旧于将拉取的 34（sequence 全局单调，
+    # 高水位幂等的前提）。
     Path(mail_path_of(state_path)).write_text(json.dumps(
         {"pending": [mail_msg(33, kind="answer", body="窗内答复")]}),
         encoding="utf-8")
-    client.mail = [mail_msg(32, kind="note", body="窗内新消息")]
+    client.mail = [mail_msg(34, kind="note", body="窗内新消息")]
     monitor.poll_once()
     assert client.check_mail_calls == 1, "节流窗内零网络拉取"
     assert any("窗内答复" in t for _, t in face.posts), face.posts
@@ -1985,10 +1995,13 @@ def stalls_path_of(state_path):
 
 def stall_client(state="running", deliverable="external_branch",
                  age_s=4000.0, last_seen=None):
-    """僵态测试客户端：board 行＝running＋交付面＋created/last_seen 口径。"""
+    """僵态测试客户端：board 行＝running＋交付面（4.0.0 行 deliverable 在
+    delivery 键下）＋created/last_seen 口径（last_seen＝行版本时间——
+    v4 无 worker 心跳面，催办空闲基准即它）。"""
     client = FakeAgoraClient()
     client.tasks[TID] = {
-        "state": state, "deliverable": deliverable, "delivery": {},
+        "state": state,
+        "delivery": {"deliverable": deliverable},
         "created": time.time() - age_s, "last_seen": last_seen}
     return client
 
@@ -2237,12 +2250,13 @@ DEAD_BODY = (f"任务 {TID} verify 命令自身死（exit 127：命令不存在/
 
 def infra_stuck_client(state="done", in_gate=False, delivery_status="pending",
                        commit=None):
-    """verify 机械失败驻留形态客户端：board 行＝done＋门已走完＋交付面
-    未到 awaiting_external（gate 死在门内，delivery 停 pending）。"""
+    """verify 机械失败驻留形态客户端：board 行＝done＋门已走完（不在飞）
+    ＋交付面未到 awaiting_external（gate 死在门内，delivery 停 pending）。"""
     client = FakeAgoraClient()
+    if in_gate:
+        client.gate_runs.add(TID)
     client.tasks[TID] = {
-        "state": state, "in_gate": in_gate,
-        "deliverable": "external_branch",
+        "state": state,
         "created": time.time(), "last_seen": None,
         "delivery": {"mode": "external_branch", "status": delivery_status,
                      "commit": commit, "base": None, "attempt": 0,
@@ -2338,13 +2352,108 @@ def test_verify_infra_delay_window_in_gate_no_action(tmp_path, monkeypatch):
         tmp_path, monkeypatch, client)
     client.mail = [mail_msg(34, kind="result", body=INFRA_BODY)]
     monitor.poll_once()  # 登记
-    client.tasks[TID]["in_gate"] = True  # 派发方/服务端兜底已重排进 gate
+    client.gate_runs.add(TID)  # 派发方/服务端兜底已重排进 gate（正源在飞）
 
     age_reverify_window(state_path)
     monitor.poll_once()  # 到期复查：board 已非驻留 → 不 reverify
 
     assert client.reverify_calls == []
     assert "recheck_at" not in reverify_store(state_path).get(TID, {})
+
+
+def test_verify_infra_gate_read_failure_falls_back_to_reverify(
+        tmp_path, monkeypatch):
+    """正源读不到（完成流程面故障）→ 退回重验兜底：视作驻留照常登记/
+    重验，真在门则服务端 state_conflict 拒——拒绝即消费（他方已处置）。"""
+    client = infra_stuck_client()
+    client.gate_error = AgoraRejected(
+        "/api/v4/task/reverify -> HTTP 409: state_conflict: 完成流程在飞",
+        code="state_conflict")
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+    client.mail = [mail_msg(35, kind="result", body=INFRA_BODY)]
+
+    monitor.poll_once()  # 正源读不到：兜底视作驻留 → 登记复查
+    assert reverify_store(state_path)[TID]["recheck_at"] > 0
+    assert any("backstop" in m for m in journal), journal
+
+    age_reverify_window(state_path)
+    monitor.poll_once()  # 到期复查：正源仍读不到 → 照常重验（服务端拒）
+
+    assert client.reverify_calls == [TID], "兜底路径不得吞掉重验动作"
+
+
+def test_stall_ladder_idle_baseline_is_row_version_time(
+        tmp_path, monkeypatch):
+    """4.0.0 口径钉子：催办空闲基准＝board 行版本时间（last_seen 由
+    updated_at_ms 换算——无 worker 心跳面，行刷新即活动）。行新鲜不催
+    办；行陈旧才进第一档。"""
+    fresh_row = stall_client(age_s=4000.0, last_seen=time.time())
+    monitor, _, _, _ = stall_monitor(tmp_path, fresh_row)
+    monitor.poll_once()
+    assert fresh_row.nudges == [], "行版本时间新鲜＝零板面活动不成立，不催办"
+
+    stale_row = stall_client(age_s=4000.0, last_seen=time.time() - 4000.0)
+    monitor, _, _, _ = stall_monitor(tmp_path, stale_row)
+    monitor.poll_once()
+    assert len(stale_row.nudges) == 1, "行版本时间陈旧＝零活动超阈值，进第一档"
+
+
+def test_worker_question_replay_after_restart_posts_comment_once(
+        tmp_path, monkeypatch):
+    """4.0.0 全量重放面：重启后客户端水位归零重放旧消息——worker 的提
+    问/回答按持久 sequence 高水位幂等（各恰一条评论）；新消息照常呈面。"""
+    client = FakeAgoraClient()
+    client.tasks[TID] = {"state": "running", "created": time.time(),
+                         "delivery": {"deliverable": "external_branch"},
+                         "last_seen": time.time()}
+    face = ConversationFace()
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client, face=face)
+
+    client.mail = [mail_msg(40, kind="question", body="需要 root 改账"),
+                   mail_msg(41, kind="answer", body="已确认方案 A")]
+    monitor.poll_once()
+    assert len(face.posts) == 2, face.posts
+
+    # 重启：新 monitor 实例（同一 state 面），客户端水位归零重放同两行
+    monitor2, state_path2, journal2, face2 = conversation_monitor(
+        tmp_path, monkeypatch, client, face=face)
+    assert str(state_path2) == str(state_path)
+    client.mail = [mail_msg(40, kind="question", body="需要 root 改账"),
+                   mail_msg(41, kind="answer", body="已确认方案 A")]
+    monitor2.poll_once()
+    assert len(face2.posts) == 2, \
+        f"重放不得重复发评论: {face2.posts}"
+
+    # 新消息（更高 sequence）照常呈面
+    client.mail = [mail_msg(42, kind="question", body="又有新问题")]
+    monitor2.poll_once()
+    assert len(face2.posts) == 3
+    assert "又有新问题" in face2.posts[2][1]
+
+
+def test_mail_poison_row_without_sequence_consumed_not_replayed(
+        tmp_path, monkeypatch):
+    """毒形行丢弃口径（4.0.0 行 id 缺整数 sequence）：消费＋journal 一
+    行，不重放、不吞同批其他消息；水位不为毒行前移。"""
+    client = FakeAgoraClient()
+    client.tasks[TID] = {"state": "running", "created": time.time(),
+                         "delivery": {"deliverable": "external_branch"},
+                         "last_seen": time.time()}
+    monitor, state_path, journal, face = conversation_monitor(
+        tmp_path, monkeypatch, client)
+    poison = {"id": "msg-no-seq", "task": TID, "kind": "note",
+              "body": "poison row"}
+    good = mail_msg(50, body="进度正常")
+    client.mail = [poison, good]
+
+    monitor.poll_once()
+    assert len(face.posts) == 1, "毒行不入报告库不镜像，好行照常处理"
+    store = json.loads(Path(mail_path_of(state_path)).read_text("utf-8"))
+    assert store["pending"] == [], "毒行消费不重放"
+    assert store["processed_upto"] == 50, "水位只被整数 sequence 前移"
+    assert any("poison" in m for m in journal), journal
 
 
 def test_verify_infra_corrupt_sidecar_rows_sanitized(tmp_path, monkeypatch):

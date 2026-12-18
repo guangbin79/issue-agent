@@ -2,11 +2,11 @@
 """health_digest.py tests: fake instances under tmp roots, injected seams.
 
 Seams (per 任务页 ag-723860 contract): service-state probe, journal reader,
-agora probe — tests never touch real systemctl/journalctl/agorad. The one
-real-path test spins the repo's standard recording HTTP server (same pattern
-as tests/test_agora_client.py) to exercise the DEFAULT agora probe end to
-end: service.json/root.token discovery, X-Agora-Token header, /doctor +
-/board detail parsing.
+agora probe — tests never touch real systemctl/journalctl/agorad. The
+default agora probe (4.0.0 移植第二单) rides AgoraClient end to end — the
+credential chain itself is covered by tests/test_agora_client.py, so here
+the client class is faked to pin the probe's row mapping: doctor liveness,
+board row projection, not_found → missing, failures → ok:False.
 
 Run: python3 -m pytest tests/test_health_digest.py -q
 """
@@ -32,11 +32,7 @@ import http.server  # noqa: F401 -- preload stdlib http; used indirectly
 for _p in _saved:
     sys.path.insert(0, _p)
 
-import contextlib
 import subprocess
-import threading
-import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import health_digest
 
@@ -108,11 +104,9 @@ def test_all_green_agora_mode_rc0(tmp_path):
     make_instance(tmp_path, "demo-issue-agent", mode="agora", agora_home="/ah",
                   issues={"7": ("active", "ag-1"), "8": ("done", "ag-2")})
     tasks = {
-        "ag-1": {"client_key": "demo-issue-agent:issue-7:note-1",
-                 "state": "done", "created": now - 7200,
+        "ag-1": {"state": "done", "created": now - 7200,
                  "awaiting_external": True, "title": "t7", "error": ""},
-        "ag-2": {"client_key": "demo-issue-agent:issue-8:note-1",
-                 "state": "merged", "created": now - 9999,
+        "ag-2": {"state": "merged", "created": now - 9999,
                  "awaiting_external": False, "title": "t8", "error": ""},
     }
     rc, text = run_digest(tmp_path, now=now, service_state=lambda svc: "active",
@@ -125,17 +119,58 @@ def test_all_green_agora_mode_rc0(tmp_path):
     assert "全部正常" in text
 
 
-def test_foreign_client_key_not_counted(tmp_path):
-    """非本服务 client_key 前缀的任务不入在飞计数（<svc>:issue- 前缀口径）。"""
-    make_instance(tmp_path, "demo-issue-agent", mode="agora", agora_home="/ah",
-                  issues={"7": ("active", "ag-1")})
-    tasks = {"ag-1": {"client_key": "other-svc:issue-9:note-1",
-                      "state": "running", "created": 1.0,
-                      "awaiting_external": False, "title": "t", "error": ""}}
-    rc, text = run_digest(tmp_path, service_state=lambda svc: "active",
-                          journal_reader=lambda svc: "", agora_probe=ok_probe(tasks))
-    assert rc == 0
-    assert "在飞任务 0" in text
+def test_agora_probe_maps_client_rows_missing_and_failure(monkeypatch):
+    """B4（4.0.0 移植第二单）：health_digest 用假客户端对账——probe 经
+    AgoraClient（doctor 活性探针＋board 行投影），行按探测形状映射；
+    not_found 映射 missing 行；行缺失/不可达归 ok:False 不逃异常；
+    service_name/home/timeout 原样传给客户端（身份按服务名派生）。"""
+    import agora_client
+
+    made = []
+
+    class FakeClient:
+        def __init__(self, service_name, home, timeout_s=10):
+            self.args = (service_name, home, timeout_s)
+            made.append(self)
+
+        def doctor(self):
+            return {"health": "ok"}
+
+        def board(self, tid):
+            if tid == "ag-404":
+                raise agora_client.AgoraRejected(
+                    "/api/v4/task/get -> HTTP 404: not_found: no such task",
+                    code="not_found")
+            if tid == "ag-bad":
+                return {"task": None}  # 协议外行
+            return {"task": {"state": "blocked", "created": 123.5,
+                             "title": "t1",
+                             "delivery": {"status": "failed",
+                                          "error": "push_failed"}}}
+
+    monkeypatch.setattr(agora_client, "AgoraClient", FakeClient)
+    result = health_digest._agora_probe("/ah", "demo-issue-agent",
+                                        ["ag-1", "ag-404"], timeout_s=3.0)
+    assert result["ok"] is True
+    assert made[0].args == ("demo-issue-agent", "/ah", 3.0)
+    assert result["tasks"]["ag-1"] == {
+        "state": "blocked", "created": 123.5, "title": "t1",
+        "error": "push_failed", "awaiting_external": False}
+    assert result["tasks"]["ag-404"]["state"] == "missing"
+
+    class DownClient(FakeClient):
+        def doctor(self):
+            raise agora_client.AgoraUnavailable("unreachable (fake)")
+
+    monkeypatch.setattr(agora_client, "AgoraClient", DownClient)
+    down = health_digest._agora_probe("/ah", "svc", [])
+    assert down["ok"] is False
+    assert "AgoraUnavailable" in down["error"]
+
+    monkeypatch.setattr(agora_client, "AgoraClient", FakeClient)
+    bad = health_digest._agora_probe("/ah", "svc", ["ag-bad"])
+    assert bad["ok"] is False
+    assert "AgoraProtocolError" in bad["error"]
 
 
 def test_clarify_aging_listed_as_know(tmp_path):
@@ -291,7 +326,8 @@ def test_pending_only_is_not_a_problem(tmp_path):
 
 
 def test_agora_blocked_bucketed_and_named(tmp_path):
-    """在飞分桶（健康/排队/卡死）＋blocked 逐单点名（tid/标题/error/年龄）。"""
+    """在飞分桶（健康/排队/卡死）＋blocked 逐单点名（tid/标题/error/年龄）。
+    4.0.0 移植：行查询面＝账本 tid 对账（v4 行无 client_key，无前缀过滤）。"""
     now = 1_000_000.0
     make_instance(tmp_path, "demo-issue-agent", mode="agora", agora_home="/ah",
                   issues={"7": ("active", "ag-1"), "8": ("active", "ag-2"),
@@ -525,184 +561,8 @@ def test_repo_weird_filename_does_not_crash(tmp_path):
     assert "同步" in text
 
 
-# --- 默认 agora 探针（真实 HTTP，本机假服务） -----------------------------------
-
-class _RecordingHandler(BaseHTTPRequestHandler):
-    def _handle(self):
-        parsed = urllib.parse.urlparse(self.path)
-        length = int(self.headers.get("Content-Length") or 0)
-        raw_body = self.rfile.read(length) if length else b""
-        record = {"path": parsed.path,
-                  "token": self.headers.get("X-Agora-Token"),
-                  "json": json.loads(raw_body) if raw_body else None}
-        self.server.requests.append(record)
-        if parsed.path == "/doctor":
-            status, payload = 200, {"models": ["m"]}
-        elif parsed.path == "/board":
-            tid = record["json"]["task"]
-            status, payload = 200, {"task": {
-                "client_key": f"demo-issue-agent:issue-7:note-{tid[-1]}",
-                "state": "done", "created": 1234.5, "title": "demo task",
-                "delivery": {"status": "awaiting_external",
-                             "error": "boom"}}}
-        else:
-            status, payload = 404, {"error": "not found"}
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_POST = _handle
-
-    def log_message(self, *args):
-        pass
-
-
-@contextlib.contextmanager
-def fake_agora():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
-    server.requests = []
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
-def write_agora_home(tmp_path, port):
-    home = tmp_path / "plaza"
-    (home / ".agora").mkdir(parents=True)
-    (home / ".agora" / "service.json").write_text(json.dumps({"port": port}))
-    (home / ".agora" / "root.token").write_text(ROOT_TOKEN + "\n")
-    return str(home)
-
-
-def test_default_probe_http_roundtrip(tmp_path):
-    with fake_agora() as server:
-        home = write_agora_home(tmp_path, server.server_address[1])
-        result = health_digest._agora_probe(home, "demo-issue-agent",
-                                            ["ag-1", "ag-2"], timeout_s=5)
-    assert result["ok"] is True
-    assert set(result["tasks"]) == {"ag-1", "ag-2"}
-    row = result["tasks"]["ag-1"]
-    assert row["state"] == "done"
-    assert row["awaiting_external"] is True
-    assert row["title"] == "demo task"
-    assert row["error"] == "boom"
-    assert row["client_key"].startswith("demo-issue-agent:issue-")
-    paths = [r["path"] for r in server.requests]
-    assert paths[0] == "/doctor"
-    assert sorted(paths[1:]) == ["/board", "/board"]
-    assert all(r["token"] == ROOT_TOKEN for r in server.requests)
-
-
-def test_default_probe_task_404_missing_and_500_unreachable(tmp_path):
-    """/board 单任务 404＝悬空（missing）非整体不可达；非 404（500）仍不可达。"""
-    class _MissingBoard(_RecordingHandler):
-        def _handle(self):
-            parsed = urllib.parse.urlparse(self.path)
-            length = int(self.headers.get("Content-Length") or 0)
-            body_json = json.loads(
-                self.rfile.read(length) or b"{}") if length else None
-            if parsed.path == "/doctor":
-                status, payload = 200, {"ok": True}
-            elif parsed.path == "/board" and body_json["task"] == "ag-9":
-                status, payload = 404, {"error": {"code": "not_found",
-                                                  "message": "task ag-9 不存在"}}
-            elif parsed.path == "/board" and body_json["task"] == "ag-5":
-                status, payload = 500, {"error": "boom"}
-            elif parsed.path == "/board":
-                status, payload = 200, {"task": {
-                    "client_key": "demo-issue-agent:issue-7:note-1",
-                    "state": "running", "created": 1234.5, "title": "t",
-                    "delivery": {}}}
-            else:
-                status, payload = 404, {"error": "not found"}
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        do_POST = _handle
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _MissingBoard)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        home = write_agora_home(tmp_path, server.server_address[1])
-        result = health_digest._agora_probe(home, "demo-issue-agent",
-                                            ["ag-1", "ag-9"], timeout_s=5)
-        assert result["ok"] is True
-        assert result["tasks"]["ag-1"]["state"] == "running"
-        assert result["tasks"]["ag-9"]["state"] == "missing"
-        result = health_digest._agora_probe(home, "demo-issue-agent",
-                                            ["ag-1", "ag-5"], timeout_s=5)
-        assert result["ok"] is False
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def test_default_probe_root_token_v3_json_form(tmp_path):
-    """F160：health_digest 与 agora_client 同读 root.token——v3 authsvc
-    JSON 两形读共用 parse_root_token（好形生效，坏形 ok:False 不泄漏）。"""
-    with fake_agora() as server:
-        home = write_agora_home(tmp_path, server.server_address[1])
-        with open(home + "/.agora/root.token", "w", encoding="utf-8") as f:
-            json.dump({"token": ROOT_TOKEN}, f)
-        result = health_digest._agora_probe(home, "demo-issue-agent",
-                                            [], timeout_s=5)
-        assert result["ok"] is True
-        assert all(r["token"] == ROOT_TOKEN for r in server.requests)
-
-        with open(home + "/.agora/root.token", "w", encoding="utf-8") as f:
-            json.dump({"token": 5}, f)
-        result = health_digest._agora_probe(home, "demo-issue-agent", [])
-        assert result["ok"] is False
-        assert ROOT_TOKEN not in result["error"]
-
-
 def test_default_probe_discovery_failure_no_leak(tmp_path):
     result = health_digest._agora_probe(str(tmp_path / "nowhere"),
                                         "demo-issue-agent", [])
     assert result["ok"] is False
     assert ROOT_TOKEN not in result["error"]
-
-
-def test_default_probe_non_dict_board_response(tmp_path):
-    """/board 200 但顶层非 dict（null/[]）→ ok:False 归类返回，不逃异常。"""
-    class _NullBoard(_RecordingHandler):
-        def _handle(self):
-            length = int(self.headers.get("Content-Length") or 0)
-            self.rfile.read(length)
-            body = b"null" if self.path == "/board" else b"{}"
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        do_POST = _handle
-
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _NullBoard)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        home = write_agora_home(tmp_path, server.server_address[1])
-        result = health_digest._agora_probe(home, "demo-issue-agent",
-                                            ["ag-1"], timeout_s=5)
-    finally:
-        server.shutdown()
-        server.server_close()
-    assert result["ok"] is False
-    assert "non-dict" in result["error"]

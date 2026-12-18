@@ -26,11 +26,11 @@ systemctl --user restart（每实例每 run 至多一次）。
 每实例检查：① systemctl --user is-active；② 近 24h journal 中
 CRITICAL/Traceback/blocked/dropped 计数；③ 账本 ~/.local/state/<svc>/state.json
 blocked/pending 计数（pending＝claim 后在办占位，只计数不计问题）；
-④ execution_mode=agora 实例：agorad 可达性（POST /doctor，root 牌）
-＋本服务任务（client_key 前缀 <svc>:issue-，按账本 agora_task_id 对账）
-在飞分桶计数（健康/排队/卡死）与最老 awaiting_external 年龄；blocked
-卡死逐单点名（tid/标题/delivery.error/年龄）计问题；task 404＝plaza
-查无（悬空）——账本终态引用静默计数，非终态在办回合计悬空问题。
+④ execution_mode=agora 实例：agorad 可达性（AgoraClient 服务自检面）
+＋本服务任务（按账本 agora_task_id 对账）在飞分桶计数（健康/排队/卡
+死）与最老 awaiting_external 年龄；blocked 卡死逐单点名（tid/标题/
+delivery.error/年龄）计问题；task 查无＝plaza 悬空——账本终态引用静
+默计数，非终态在办回合计悬空问题。
 末尾全局检查⑤：固定清单本地消费仓（cron/daemon 读本地文件，agora
 合并只推远端不拉＝功能静默空转）逐仓 git fetch 后比 HEAD..@{u}，
 落后或 fetch 失败＝问题；dirty 只附注。
@@ -40,14 +40,11 @@ blocked/pending 计数（pending＝claim 后在办占位，只计数不计问题
 localhost；fetch 仅 GitHub 远端。
 """
 
-import http.client
 import json
 import os
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -146,57 +143,34 @@ def _journal_text(svc):
 
 
 def _agora_probe(agora_home, service_name, task_ids, timeout_s=3.0):
-    """agorad 可达性＋任务面快照（root 牌，仅 localhost，超时短）。
+    """agorad 可达性＋任务面快照（AgoraClient 全 v4 面，仅 localhost，
+    超时短；凭据链由客户端内部处理，本模块零凭据文件读取）。
 
-    返回 {"ok": True, "tasks": {tid: {client_key, state, created,
-    title, error, awaiting_external}}} 或 {"ok": False, "error": …}。错误文本只带
-    异常类名/值——root 牌值永不入文本（服务端回显也照抹不了：根本不拼）。
+    返回 {"ok": True, "tasks": {tid: {state, created, title, error,
+    awaiting_external}}} 或 {"ok": False, "error": …}。错误文本只带
+    异常类名/值——凭据值永不入文本（客户端异常面另有抹牌词表兜底）。
     """
+    client = agora_client.AgoraClient(service_name=service_name,
+                                      home=agora_home, timeout_s=timeout_s)
+    tasks = {}
     try:
-        agora_dir = Path(agora_home) / ".agora"
-        service = json.loads(
-            (agora_dir / "service.json").read_text(encoding="utf-8"))
-        port = int(service["port"])
-        if not 1 <= port <= 65535:
-            raise ValueError(f"port out of range: {port}")
-        token = agora_client.parse_root_token(
-            (agora_dir / "root.token").read_text(encoding="utf-8"))
-        if not token or not all(0x21 <= ord(c) <= 0x7E for c in token):
-            raise ValueError("root token missing or illegal")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        return {"ok": False, "error": f"service discovery failed: {exc}"}
-
-    def call(path, body):
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{port}{path}",
-            data=json.dumps(body).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json",
-                     "X-Agora-Token": token})
-        with urllib.request.urlopen(request, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    try:
-        call("/doctor", {})
-        tasks = {}
+        client.doctor()  # 服务自检面＝活性探针
         for tid in task_ids:
             try:
-                payload = call("/board", {"task": tid})
-            except urllib.error.HTTPError as exc:
-                if exc.code != 404:
+                row = client.board(tid).get("task")
+            except agora_client.AgoraRejected as exc:
+                if exc.code != "not_found":
                     raise
                 # plaza 查无此任务（重建/换账残留）＝悬空，不作不可达
-                tasks[tid] = {"client_key": "", "state": "missing",
-                              "created": 0.0, "title": "", "error": "",
+                tasks[tid] = {"state": "missing", "created": 0.0,
+                              "title": "", "error": "",
                               "awaiting_external": False}
                 continue
-            if not isinstance(payload, dict):  # 200 但协议外响应体（null/[]）
-                raise ValueError(f"/board {tid}: non-dict response")
-            row = payload.get("task")
             if not isinstance(row, dict):
-                raise ValueError(f"/board {tid}: missing task row")
+                raise agora_client.AgoraProtocolError(
+                    f"task get {tid}: missing task row")
             delivery = row.get("delivery") or {}
             tasks[tid] = {
-                "client_key": row.get("client_key") or "",
                 "state": row.get("state") or "",
                 "created": row.get("created") or 0.0,
                 "title": row.get("title") or "",
@@ -205,8 +179,8 @@ def _agora_probe(agora_home, service_name, task_ids, timeout_s=3.0):
                     delivery.get("status") == "awaiting_external",
             }
         return {"ok": True, "tasks": tasks}
-    except (OSError, ValueError,
-            http.client.HTTPException) as exc:  # IncompleteRead 非 OSError 子类
+    except (agora_client.AgoraUnavailable, agora_client.AgoraRejected,
+            agora_client.AgoraProtocolError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -390,8 +364,11 @@ def check_instance(svc, config_root, state_root, now, service_state,
                           f"{agora_home or '~/plaza'}/.agora/service.json"
                           " 进程是否存活"))
         else:
+            # 4.0.0 移植：行查询面＝账本 tid 对账（无 client_key 前缀过滤
+            # ——v4 行无该键）。missing 行（plaza 查无）不入在飞分桶，归
+            # 悬空通道单独计数。
             rows = {tid: r for tid, r in result["tasks"].items()
-                    if r["client_key"].startswith(f"{svc}:issue-")}
+                    if r["state"] != "missing"}
             dangling = [tid for tid, r in result["tasks"].items()
                         if r["state"] == "missing"]
             live_dangling = [tid for tid in dangling

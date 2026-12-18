@@ -3220,6 +3220,39 @@ def test_doctor_unavailable_keeps_pending_without_legacy_fallback(
         h.orch.stop()
 
 
+def test_doctor_without_models_keeps_pending_without_model_roundtrip(
+        tmp_path, monkeypatch):
+    """4.0.0 移植（ag-ce57f70d7d39 ⑥）：doctor 不带 models（生产上游缺
+    供）——不打模型往返、不计断路，日志点名根因并保留待派发；名单恢复
+    后照常派工。"""
+    client = FakeAgoraClient()
+    client.doctor_result = {}  # system/status 缺供：无 models 键
+    router_ = FakeRouter()
+    h = agora_harness(tmp_path, monkeypatch, client=client, router_=router_)
+    try:
+        h.listener.queue.put(issue_open_event(iid=7))
+        assert wait_until(lambda: h.entry(7)["agora_pending"] is True), \
+            h.journal_msgs
+        # 不打模型：Router 零调用（decide 未发生＝无往返、无失败计数）
+        assert router_.calls == [], h.journal_msgs
+        assert h.entry(7)["status"] == "pending", "保留待派发，不降级 legacy"
+        assert h.runner.new_calls == [] and h.runner.cont_calls == []
+        assert any("服务未给模型名单" in m for m in h.journal_msgs), \
+            h.journal_msgs
+
+        # 连续多轮空名单：不计断路——恢复后无需人工，直接续跑
+        requeue_retry(h, 7)
+        assert wait_until(lambda: h.entry(7)["agora_pending"] is True)
+        assert router_.calls == []
+        client.doctor_result = {"models": ["zai/glm-5.3"]}
+        requeue_retry(h, 7)
+        assert wait_until(lambda: turn_finalized(h, 7)), h.journal_msgs
+        assert len(router_.calls) == 1, "名单恢复后恰好一次模型往返"
+        assert client.created_ids == ["ag-123"]
+    finally:
+        h.orch.stop()
+
+
 def test_router_ignore_does_not_create_and_closes(tmp_path, monkeypatch):
 
     """计划 L224：Router ignore 不建单——走现有范围外评论＋关单策略（关单＝
