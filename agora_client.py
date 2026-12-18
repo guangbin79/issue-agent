@@ -96,7 +96,10 @@ class AgoraProtocolError(RuntimeError):
 def parse_root_token(raw):
     """root 牌文件原文 → 牌值。两形兼容：JSON 对象 {"token": ...}（旧
     authsvc 形）按键取；其余（含 JSON 解析失败）按明文 strip（v4 部署
-    的 token_file 内容即明文）。dict 形而缺键/非 str 抛 ValueError。"""
+    的 token_file 内容即明文）。
+    shortcut: v4 迁移后无生产调用方（health_digest 已改走签牌链，4.0.0
+    的发现面不再产 root.token 明文文件）——保留作 v3 工件兼容工具面与
+    既有测试锚，外部工具读旧部署时仍可用；上游弃 v3 工件后可删。"""
     text = raw.strip()
     try:
         cred = json.loads(text)

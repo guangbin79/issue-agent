@@ -305,6 +305,9 @@ class AgoraMonitor:
         # ag-03f9f3：补登记重试节流（(iid, tid) -> 上次尝试 monotonic，
         # _guard 保护；重启清零——启动恢复本就全量登记一次）
         self._reconcile_retry = {}
+        # 收件序列回归检测（评审环 R1-B1）：本进程成功拉取次数——首轮拉取
+        # 含 ≤ 高水位旧行＝正常重启重放；非首轮再出现＝服务端序列空间重建
+        self._mail_pull_count = 0
         # ag-1c7315（评审 R1）：处置路径（worker 线程）与轮询（poll 线程）
         # 首次出现跨线程并发面——reports sidecar 写者互斥＋per-issue 对账串行
         self._store_lock = threading.Lock()
@@ -1624,9 +1627,26 @@ class AgoraMonitor:
                               f"next poll: {exc}")
                 return
             self._mail_pull_last = now
+            self._mail_pull_count += 1
             if batch:
+                high = self._mail_seq_load()
+                if self._mail_pull_count > 1:
+                    # 评审环 R1-B1 序列回归护栏：同进程客户端水位 ≥ 高水位，
+                    # 非首轮拉取本不该再见到旧行——出现即服务端序列空间重建
+                    # （plaza 重建/回滚）：旧空间行不会被新服务重投，水位归
+                    # 零整批按新序列重处理，丢消息面收敛为可诊断。首轮拉取
+                    # 含旧行＝正常重启重放，照常按高水位跳过。
+                    seqs = [s for m in batch
+                            if isinstance(m, dict)
+                            and (s := self._mail_seq(m)) is not None]
+                    if seqs and min(seqs) <= high:
+                        self._journal(
+                            f"agora-monitor: mail sequence regression (min "
+                            f"{min(seqs)} <= watermark {high})——agora 存储"
+                            "重建？水位归零，整批按新序列重处理")
+                        high = 0
                 try:
-                    self._mail_store_write(batch, self._mail_seq_load())
+                    self._mail_store_write(batch, high)
                 except OSError as exc:
                     # B 册裁定：拉取即送达无 ack——预落盘失败也不得整批
                     # 丢弃；就地处理，渐进推进面各自落盘能保多少保多少
@@ -1708,6 +1728,8 @@ class AgoraMonitor:
                 if seq is not None and seq <= high:
                     remaining = remaining[1:]
                     self._mail_store_write(remaining, high)
+                    self._journal(f"agora-monitor: mail seq {seq} <= watermark "
+                                  f"{high}; processed replay skipped")
                     continue  # 重启重放的已处理行：高水位幂等跳过并出 pending
                 try:
                     self._process_message(message)
