@@ -92,8 +92,8 @@ daemon 不再本地拉起 opencode worker，而是经**持久语义 Router** 分
 修码＋门体验证，issue-agent 只负责把验证过的 commit 精确推到开发分支。
 依赖、启用与试点步骤见 DEPLOY.md「agora 模式部署」。
 
-- **依赖**：同机已部署的 agorad 实例（agents-agora 4.0.0，含 external_branch
-  交付、幂等建单与多实例隔离）。凭据面：issue-agent 以 root 牌
+- **依赖**：同机已部署的 agorad 实例（F94–F103 交付栈，含 external_branch
+  交付、client_key 幂等建单与多实例隔离）。凭据面：issue-agent 以 root 牌
   为 `issue-agent:<service_name>` 身份签发/取回 dispatcher 牌（一次性，进程
   内缓存；root 牌仅此用途，不落日志与配置）；Gitea PAT 仍只留在 issue-agent。
 - **启用/回滚**：`.issue-agent.json` 加 `agora` 节（或等价 `ISSUE_AGENT_*`

@@ -914,8 +914,7 @@ def test_illegal_token_characters_rejected_before_header(tmp_path):
         make_client(str(home)).doctor()
 
 
-# --- parse_root_token (v3 两形兼容工具面；v4 迁移后无生产调用方，
-# health_digest 已改走 AgoraClient 签牌链——保留作旧部署工件兼容与测试锚) ---
+# --- parse_root_token (v3 两形兼容面，health_digest 直连面仍用) ---------------
 
 
 def test_parse_root_token_two_forms():

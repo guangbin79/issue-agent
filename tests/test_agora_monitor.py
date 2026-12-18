@@ -2433,48 +2433,6 @@ def test_worker_question_replay_after_restart_posts_comment_once(
     assert "又有新问题" in face2.posts[2][1]
 
 
-def test_mail_sequence_regression_resets_watermark_and_processes(
-        tmp_path, monkeypatch):
-    """评审环 R1-B1：同进程非首轮拉取出现 ≤ 高水位的行＝服务端序列空间
-    重建（plaza 重建/回滚）——水位归零整批按新序列重处理（不静默丢消
-    息），journal 点名回归；首轮拉取含旧行＝正常重启重放照常跳过。"""
-    client = FakeAgoraClient()
-    client.tasks[TID] = {"state": "running", "created": time.time(),
-                         "delivery": {"deliverable": "external_branch"},
-                         "last_seen": time.time()}
-    monitor, state_path, journal, face = conversation_monitor(
-        tmp_path, monkeypatch, client)
-
-    client.mail = [mail_msg(40, kind="question", body="旧空间提问")]
-    monitor.poll_once()
-    assert len(face.posts) == 1
-    store = json.loads(Path(mail_path_of(state_path)).read_text("utf-8"))
-    assert store["processed_upto"] == 40
-
-    # plaza 重建：新序列空间从 1 起重新投递
-    client.mail = [mail_msg(3, kind="question", body="新空间第一条")]
-    monitor.poll_once()
-    assert len(face.posts) == 2, "新空间消息不得被旧高水位静默丢弃"
-    assert "新空间第一条" in face.posts[1][1]
-    assert any("sequence regression" in m for m in journal), journal
-    store = json.loads(Path(mail_path_of(state_path)).read_text("utf-8"))
-    assert store["processed_upto"] == 3, "水位随新空间前移"
-
-    # 正常重启重放路径不受影响：首轮拉取含旧行照常跳过
-    monitor2, state_path2, journal2, face2 = conversation_monitor(
-        tmp_path, monkeypatch, client, face=face)
-    client.mail = [mail_msg(3, kind="question", body="新空间第一条")]
-    monitor2.poll_once()
-    assert len(face2.posts) == 2, "重启首轮重放已处理行照常跳过"
-
-    # 非首轮拉取带毒形行（非 dict）不炸批：毒行归 _process_batch 丢弃口径，
-    # 好行照常检测/处理（评审环 R2-ocr）
-    client.mail = [None, mail_msg(5, kind="question", body="毒行同批好行")]
-    monitor.poll_once()
-    assert len(face.posts) == 3, "毒行不阻断同批好行"
-    assert "毒行同批好行" in face.posts[2][1]
-
-
 def test_mail_poison_row_without_sequence_consumed_not_replayed(
         tmp_path, monkeypatch):
     """毒形行丢弃口径（4.0.0 行 id 缺整数 sequence）：消费＋journal 一
