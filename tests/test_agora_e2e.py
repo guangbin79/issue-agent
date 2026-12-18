@@ -1,25 +1,24 @@
 # ruff: noqa: E402 -- imports are ordered around the stdlib-http preload shim below
-"""真实 agora e2e（4.0.0 栈）：起**真实 agorad v4 临时实例**测 issue-agent 全链。
+"""真实 agora e2e（计划 Task 6）：起**真实 agorad 临时实例**测 issue-agent 全链。
 
-夹具（agents-agora tests/v4 同款装配）：独立临时 home＋端口 0 的真实
-V4Stack（ProductionCompletionHost＋真 Gitx＋StubOpencode 顶替 worker 的
-opencode 服务）经 make_server_v4 监听；home 显式传给 V4Stack 与
-AgoraClient（测试进程不设 AGORA_HOME、不依赖指针文件，夹具里显式拨掉
-继承值保证零生产接触）；临时 bare git 远端＋项目克隆（真 git）＋fake
-Gitea API（tests/test_api.py 模式）。被测方是 issue-agent——
-orchestrator/agora_client/agora_monitor/state/fsm/gitop 全真码；worker 侧
-用 agents-agora 的 stub oc 与真完成流程驱动（task.start→env 内真提交→
-留言→task.complete→门→awaiting_external），Router LLM 决策由
-tests/test_router.py 证明，此处以脚本化 Router 代役。
+夹具（参照 opencode-agora tests/e2e/multi_instance_delivery.py 的
+assemble/make_server 模式）：独立临时 AGORA_HOME＋端口 0 的真实 agorad 服务
+（StubOpencode 顶替 worker 的 opencode 服务）、临时 bare git 远端＋项目克隆
+（真 git）、fake Gitea API（tests/test_api.py 模式：真 urllib 往返＋本地
+scripted HTTP 服务）。被测方是 issue-agent——orchestrator/agora_client/
+agora_monitor/state/fsm/gitop 全真码；worker 侧行为由 agora F102 九场景证明、
+Router LLM 决策由 tests/test_router.py 证明，此处分别以测试替身 worker（HTTP
+面动作）与脚本化 Router 代役。
 
-场景：
-  1. 新 issue→Router→agora worker done→verify 过门→awaiting_external→
-     issue-agent 精确推送→task.deliver(delivered)→closed→Gitea 回评
-     （坑位行原样保留）；默认分支 SHA 全程不动；worker 零 push（远端引用
-     快照）、零嵌套 worktree。
-  1b. out_of_band 只读轮＝零提交断言验收＋豁免旗（建单形状断言）。
+场景（计划 Task 6 Step 1 原文）：
+  1. 新 issue→Router→agora worker done→评审锚/verify→awaiting_external→
+     issue-agent 精确推送→task_deliver(delivered)→Gitea 回评（坑位行原样
+     保留）；评审恰一次（worker done 前的锚×1）、legacy _run_review_phase
+     零调用；默认分支 SHA 全程不动；worker 零 push（远端引用快照）、零嵌套
+     worktree。
   2. non_ff 真分叉（F110）：远端前推→issue-agent 携 base 确认→agora 祖先
-     预判直接 diverged/blocked（不进门队列）→面板求助人工。
+     预判直接 diverged/blocked（不进门队列不烧集成 verify）→面板求助人工；
+     二次推送交付。
   3. daemon 重启恢复：awaiting_external 中重启不重复建单，恢复轮询完成交付。
   4. create 后崩溃（dispatch 前中断）：client_key 幂等取回原任务，恢复后
      走完全链。
@@ -66,41 +65,25 @@ from api import GitLabClient
 from router import RouterDecision
 
 PKG_DIR = Path(__file__).resolve().parent.parent
-# agorad v4 源检出候选（agents-agora 4.0.0：compose_v4/serverv4 装配面）。
-# 以 e2e 实际依赖的符号探测——检出在但代际不符（无 compose_v4）＝同缺席
-# 处理，import 失败降级 skip 并写明原因（goal：仅找不到检出才允许跳过）。
-_AGORAD_CANDIDATES = (Path("/home/guangbin/agents-agora"),
-                      Path("/home/guangbin/opencode-agora"))
-AGORAD_SRC = None
-for _candidate in _AGORAD_CANDIDATES:
-    if not _candidate.is_dir():
-        continue
-    sys.path.insert(0, str(_candidate))
+# agorad 源检出候选（首选新代 opencode-agora；检出在但代际不符＝同缺席
+# 处理——以 e2e 实际依赖的符号探测，import 失败降级 skip，ag-e5d62a）
+_AGORAD_CANDIDATES = (Path("/home/guangbin/opencode-agora"),
+                      Path("/home/guangbin/agents-agora"))
+AGORAD_SRC = next((p for p in _AGORAD_CANDIDATES if p.is_dir()), None)
+if AGORAD_SRC is not None:
+    sys.path.insert(0, str(AGORAD_SRC))
     try:
-        from agorad.compose_v4 import V4Stack  # noqa: E402 -- 探测＝兼容判据
-        from agorad.serverv4 import make_server_v4  # noqa: E402
-        from agorad.access.credential_files_v4 import (  # noqa: E402
-            write_root_descriptor)
-        AGORAD_SRC = _candidate
-        break
+        from agorad.main import assemble  # noqa: E402 -- 探测＝兼容判据
+        from agorad.transport.httpd import make_server  # noqa: E402
     except ImportError:
-        sys.path.remove(str(_candidate))
+        AGORAD_SRC = None
 if AGORAD_SRC is None:
-    pytest.skip("agents-agora checkout with agorad.compose_v4 not available "
-                f"in {list(map(str, _AGORAD_CANDIDATES))} (real-instance e2e)",
+    pytest.skip("agorad source (assemble/transport.httpd) not available in "
+                f"{list(map(str, _AGORAD_CANDIDATES))} (real-instance e2e)",
                 allow_module_level=True)
-
-from agorad.access import worker_home  # noqa: E402
-from agorad.access.completion_host import (  # noqa: E402
-    AmbientNotifier, ProductionCompletionHost)
-from agorad.access.effect_runner import recorded_env  # noqa: E402
-from agorad.access.gitx import Gitx  # noqa: E402
-from agorad.access.oc import Oc  # noqa: E402
-from agorad.gateverify import DiskArtifactSink  # noqa: E402
-from agorad.main import instance_identity  # noqa: E402
-
 # agorad 包（真实服务实例源码）；stub_opencode 以文件路径直载——pytest 把本
 # 仓 tests/ 也注册为包名 tests，同名包注入会撞车。
+
 _spec = importlib.util.spec_from_file_location(
     "agora_e2e_stub_opencode", AGORAD_SRC / "tests" / "stub_opencode.py")
 _stub_mod = importlib.util.module_from_spec(_spec)
@@ -111,7 +94,7 @@ SERVICE = "issue-agent-e2e"
 PROJECT = "acme/widget"
 DEFAULT_BRANCH = "main"
 # worker 模型须过 agorad 的 providerID/modelID 校验；StubOpencode 的 /agent
-# 面恰好登记了它。
+# 面恰好登记了它（doctor models 含此条）。
 WORKER_MODEL = "zai-coding-plan/glm-5.3"
 ROUTER_GOAL = ("修复 issue#7 的构建失败：补齐缺失测试并让门禁全绿。\n"
                "沉淀：涉及知识/经验时按仓内 docs/agents 契约归档。\n"
@@ -148,28 +131,16 @@ def remote_refs(url, cwd):
             for line in out.splitlines() if line}
 
 
-def v4_call(port, resource, action, params, token=None, session=None,
-            operation_id=None):
-    """v4 信封原始调用（e2e 的 root/worker 侧直驱面）。"""
-    body = {"request_id": "rq-e2e-" + str(len(params)), "params": params}
-    if operation_id:
-        body["operation_id"] = operation_id
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    if session:
-        headers["X-Agora-Session-Id"] = session
+def http_call(port, path, body, token):
     req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/api/v4/{resource}/{action}",
-        data=json.dumps(body).encode(), headers=headers, method="POST")
+        f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "X-Agora-Token": token},
+        method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            env = json.loads(resp.read() or b"{}")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as exc:
-        env = json.loads(exc.read() or b"{}")
-        raise AssertionError(f"{resource}.{action} -> {exc.code}: {env}")
-    assert env.get("ok") is True, f"{resource}.{action} 失败: {env}"
-    return env["result"]
+        return exc.code, json.loads(exc.read() or b"{}")
 
 
 class FakeGitea:
@@ -185,14 +156,6 @@ class FakeGitea:
 
     def start(self):
         gitea = self
-
-        def iid(path):
-            # 守卫解析：非整数的杂散路径（如 /issues/comments/{id}）按
-            # 404 处置，不炸 handler 线程
-            try:
-                return int(path.rstrip("/").split("/")[-2])
-            except (IndexError, ValueError):
-                return None
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -213,49 +176,45 @@ class FakeGitea:
 
             def do_GET(self):
                 path = self.path.split("?")[0]
-                num = iid(path)
                 if path == f"/api/v1/repos/{PROJECT}/issues":
                     self._json(200, [
                         {"number": iid, "title": rec["title"],
                          "body": rec["body"], "state": rec["state"]}
                         for iid, rec in sorted(gitea.issues.items())
                         if rec["state"] == "open"])
-                elif num is not None and path == (
-                        f"/api/v1/repos/{PROJECT}/issues/{num}/comments"):
-                    self._json(200, gitea.comments.get(num, []))
-                elif num is not None and path == (
-                        f"/api/v1/repos/{PROJECT}/issues/{num}"):
-                    rec = gitea.issues.get(num)
+                elif path == f"/api/v1/repos/{PROJECT}/issues/{iid(path)}/comments":
+                    self._json(200, gitea.comments.get(iid(path), []))
+                elif path == f"/api/v1/repos/{PROJECT}/issues/{iid(path)}":
+                    rec = gitea.issues.get(iid(path))
                     self._json(200, rec or {"state": "open"})
                 else:
                     self._json(404, {"message": "not found"})
 
             def do_POST(self):
                 path = self.path.split("?")[0]
-                num = iid(path)
-                if num is not None and path == (
-                        f"/api/v1/repos/{PROJECT}/issues/{num}/comments"):
+                if path == f"/api/v1/repos/{PROJECT}/issues/{iid(path)}/comments":
                     gitea._next_comment_id += 1
                     note = {"id": gitea._next_comment_id,
                             "body": self._body().get("body", ""),
                             "user": {"login": "issue-agent-e2e"}}
-                    gitea.comments.setdefault(num, []).append(note)
-                    gitea.posts.append((num, note["body"]))
+                    gitea.comments.setdefault(iid(path), []).append(note)
+                    gitea.posts.append((iid(path), note["body"]))
                     self._json(201, note)
                 else:
                     self._json(404, {"message": "not found"})
 
             def do_PATCH(self):
                 path = self.path.split("?")[0]
-                num = iid(path)
-                if num is not None and path == (
-                        f"/api/v1/repos/{PROJECT}/issues/{num}"):
+                if path == f"/api/v1/repos/{PROJECT}/issues/{iid(path)}":
                     rec = gitea.issues.setdefault(
-                        num, {"title": "", "body": "", "state": "open"})
+                        iid(path), {"title": "", "body": "", "state": "open"})
                     rec.update(self._body())
                     self._json(200, rec)
                 else:
                     self._json(404, {"message": "not found"})
+
+        def iid(path):
+            return int(path.rstrip("/").split("/")[-2])
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.httpd.serve_forever,
@@ -270,8 +229,9 @@ class FakeGitea:
 
 
 class ScriptedRouter:
-    """SemanticRouter 替身：恒返回同一 dispatch 决策。decision 可注入
-    （out_of_band 只读轮场景），缺省＝代码修复类。"""
+    """SemanticRouter 替身：恒返回同一 dispatch 决策（goal 契约含沉淀/坑位/
+    Issue trailer——断言面在 agorad 建单行上核对原文入账）。decision 可注入
+    （ag-e5d62a：out_of_band 只读轮场景），缺省＝代码修复类。"""
 
     def __init__(self, decision=None):
         self.calls = 0
@@ -305,87 +265,70 @@ class FakeListener:
 
 
 class AgoradInstance:
-    """真实 agorad 4.0.0 服务实例（agents-agora tests/v4 装配同款）：
-    V4Stack（真 Gitx＋ProductionCompletionHost＋StubOpencode）经
-    make_server_v4 监听；root.json/write_root_descriptor＋service.json
-    （make_server_v4 落盘恰七键）＝AgoraClient 服务发现工件。"""
+    """真实 agorad 服务实例（同 opencode-agora e2e 的装配模式）＋
+    AgoraClient 服务发现文件（service.json/root.token，对齐生产 agorad 启动
+    的落盘面）。"""
 
     def __init__(self, home):
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
         self.stub = StubOpencode()
-        self.stub_port = self.stub.start()
+        self.stub.start()
         try:
-            self.gitx = Gitx(instance_id=instance_identity(self.home))
-            sink = DiskArtifactSink(
-                str(self.home / "state" / "gate-artifacts"), keep=50)
-            host = ProductionCompletionHost(
-                self.gitx, sink, AmbientNotifier(), verify_timeout=120)
-            self.stack = V4Stack(str(self.home), host=host,
-                                 oc=Oc(self.stub.base_url, None),
-                                 gitx=self.gitx)
-            # 组合根迟绑（生产 main 同款）：gate UoW join 要求同一 GitStore
-            # 实例；sessions/gate_resources 同批回填
-            host.store = self.stack.store
-            host.sessions = self.stack.sessions
-            host.gate_resources = self.stack.gate_resources
-            root_view = self.stack.start()
-            write_root_descriptor(str(self.home), root_view)
-            self.httpd = make_server_v4(self.stack.http_app, 0)
+            self.app = assemble(self.home, oc_url=self.stub.base_url)
+            self.root_token = self.app.auth.issue("main", "root")
+            self.httpd = make_server(self.app)
             threading.Thread(target=self.httpd.serve_forever,
                              kwargs={"poll_interval": 0.02}, daemon=True
                              ).start()
             self.port = self.httpd.server_address[1]
-            desc = json.loads(
-                (self.home / ".agora" / "root.json").read_text("utf-8"))
-            self.root_token = (self.home / desc["token_file"]).read_text(
-                "utf-8").strip()
-            service = json.loads(
-                (self.home / ".agora" / "service.json").read_text("utf-8"))
-            assert service["backend"] == "v4" and service["port"] == self.port
+            agora_dir = self.home / ".agora"
+            agora_dir.mkdir(exist_ok=True)
+            (agora_dir / "service.json").write_text(
+                json.dumps({"pid": os.getpid(), "port": self.port}), "utf-8")
+            (agora_dir / "root.token").write_text(
+                self.root_token + "\n", "utf-8")
         except Exception:
             self.stub.stop()
             raise
 
-    def call(self, resource, action, params, token=None, session=None,
-             operation_id=None):
-        return v4_call(self.port, resource, action, params,
-                       token or self.root_token, session, operation_id)
+    def call(self, path, body, token=None):
+        return http_call(self.port, path, body, token or self.root_token)
 
     def row(self, tid):
-        return self.call("task", "get", {"task_id": tid})
+        status, payload = self.call("/board", {"task": tid})
+        assert status == 200, payload
+        return payload["task"]
 
-    def wait_row(self, tid, predicate, what="", timeout=90):
+    def wait_board(self, tid, predicate, what="", timeout=90):
         return wait_until(lambda: predicate(self.row(tid)) or None,
                           timeout=timeout, what=f"{tid} {what}")
 
-    def worker_credential(self, tid):
-        """worker 牌＋会话 id（bind 后落盘的 bootstrap 面）。"""
-        base = self.home / "bootstrap" / f"pr-worker-{tid}"
-        matches = sorted(base.glob("*/s*/credential.token"))
-        assert matches, f"worker credential not staged for {tid}: {base}"
-        token_path = matches[-1]
-        sid = token_path.parts[-3]
-        return token_path.read_text("utf-8").strip(), sid
-
-    def env_dir(self, tid):
-        """env 权威读面（F410 recorded_env：succeeded dispatch 记录）。"""
-        env, _base, err = recorded_env(self.stack.store, tid)
-        assert err is None, f"recorded_env({tid}): {err}"
-        return Path(env)
+    def worker_token(self, tid):
+        path = self.home / "credentials" / f"{tid}.token"
+        return json.loads(path.read_text(encoding="utf-8"))["token"]
 
     def task_count(self):
-        return len(self.stack.store.tasks_v4_all())
+        """agorad 账本在飞任务数（state/tasks.jsonl 末行快照）。"""
+        tasks_file = self.home / "state" / "tasks.jsonl"
+        if not tasks_file.exists():
+            return 0
+        snap = None
+        for line in tasks_file.read_text(encoding="utf-8").splitlines():
+            try:
+                snap = json.loads(line)
+            except ValueError:
+                continue
+        return len((snap or {}).get("tasks", {}))
 
     def stop(self):
         self.httpd.shutdown()
         self.httpd.server_close()
-        self.stack.store.close()
         self.stub.stop()
 
 
 class E2EEnv:
-    """一个场景的全套夹具：bare origin＋项目克隆＋真实 agorad v4＋fake Gitea。"""
+    """一个场景的全套夹具：bare origin＋项目克隆＋真实 agorad＋fake Gitea。"""
 
     def __init__(self, root: Path):
         self.root = root
@@ -412,14 +355,16 @@ class E2EEnv:
         git(["clone", str(self.origin), "project"], root / "layout")
         git(["config", "user.email", "e2e@t"], self.repo)
         git(["config", "user.name", "e2e"], self.repo)
-        # 真实 agorad v4 实例＋fake Gitea
+        # 真实 agorad 实例＋fake Gitea
         self.agorad = AgoradInstance(root / "agora-home")
         self.gitea = FakeGitea()
         self.gitea_port = self.gitea.start()
         self.journal = []
         self.state_path = root / "state.json"
         self.router = ScriptedRouter()
+        self.review_phase_calls = []
         self.orch = None
+        self.worker_anchor_writes = []
         self.worker_env_worktrees = {}  # tid -> env 存活期 worktree 注册快照
 
     # ---- issue-agent 侧 --------------------------------------------------
@@ -440,10 +385,10 @@ class E2EEnv:
             protocol_path=str(PKG_DIR / "PROTOCOL.template.md"),
             ssl_verify=True, default_branch=DEFAULT_BRANCH,
             service_name=SERVICE,
-            # base-red 探针：验收命令须在任务 base 上红。空转的 "true" 在
-            # base 也绿 → done 被 gate 硬拒重开；test -f fix.txt 夹具 base
-            # 只播种 base.txt、worker 提交 fix.txt——base 红、worker head
-            # 绿，判别力成立。
+            # F107（agorad 4d8a1b6）base-red 探针：验收命令须在任务 base
+            # 上红。空转的 "true" 在 base 也绿 → done 被 gate 硬拒重开；
+            # test -f fix.txt 夹具 base 只播种 base.txt、四场景 worker 均
+            # 提交 fix.txt——base 红、worker head 绿，判别力成立。
             verify_command="test -f fix.txt",
             reconcile_interval=99999,
             agora_client=client, router=self.router, agora_monitor=monitor,
@@ -452,6 +397,12 @@ class E2EEnv:
     def start_orchestrator(self):
         assert self.orch is None
         self.orch = self.build_orchestrator()
+        # 计划锚例的 legacy_run_review_phase_calls 计数：agora 全链必须为零
+        # （替身直接短路——真件会拉起 opencode 评审进程，绝不允许发生）。
+        def spying_phase(*args, **kwargs):
+            self.review_phase_calls.append(args)
+            return True
+        self.orch._run_review_phase = spying_phase  # noqa: SLF001——e2e 间谍面
         self.orch.start()
         return self.orch
 
@@ -478,21 +429,18 @@ class E2EEnv:
         return entry.get("status") == "active" \
             and entry.get("claimed_at") is None
 
-    # ---- worker 侧（真完成流程驱动：task.start→提交→留言→complete）---------
+    # ---- worker 侧（替身 worker：HTTP 面动作，同 F102 e2e 的 worker_done） --
 
     def worker_complete(self, tid, files, msg, report):
-        """真实 worker 流程：worker 牌 task.start→env 内真提交→note 留结构
-        化报告→task.complete（{kind: commit, sha}）→门（verify_env）→
-        done＋awaiting_external。返回 (handoff sha, env_dir)。"""
-        token, sid = self.agorad.worker_credential(tid)
-        env_dir = self.agorad.env_dir(tid)
+        """真实 worker 流程：env 内真提交→恰写一次评审锚→note 留结构化报告
+        →HTTP done（六闸受理）。返回 (handoff sha, env_dir)。"""
+        token = self.agorad.worker_token(tid)
+        env_dir = Path(self.agorad.row(tid)["env_dir"])
         git(["config", "user.email", "worker@e2e"], env_dir)
         git(["config", "user.name", "worker"], env_dir)
-        row = v4_call(self.agorad.port, "task", "get", {"task_id": tid},
-                      token, sid)
-        v4_call(self.agorad.port, "task", "start",
-                {"task_id": tid, "expected_version": row["version"]},
-                token, sid, operation_id=f"e2e-start-{tid}")
+        # F111 评审链根：首个 worker 提交前的 env HEAD＝任务起点（链根语义
+        # 与生产 review-loop 一致——已存在沿旧值，不存在写本轮起点）
+        env_base = git(["rev-parse", "HEAD"], env_dir).stdout.strip()
         for name, content in files.items():
             path = env_dir / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -500,22 +448,25 @@ class E2EEnv:
         git(["add", "-A"], env_dir)
         git(["commit", "-m", msg], env_dir)
         sha = git(["rev-parse", "HEAD"], env_dir).stdout.strip()
+        anchor = env_dir / ".review-loop" / ".last-reviewed"
+        anchor.parent.mkdir(exist_ok=True)
+        anchor.write_text(sha, encoding="utf-8")
+        base_file = env_dir / ".review-loop" / ".review-base"  # F111 双件锚
+        if not base_file.exists():
+            base_file.write_text(env_base, encoding="utf-8")
+        self.worker_anchor_writes.append(sha)  # 评审锚恰一次的证据面
         # worker 零嵌套 worktree 的证据面：env 在交付收口后即被服务回收，
         # 快照须在存活期采集。
         porcelain = git(["worktree", "list", "--porcelain"], env_dir).stdout
         self.worker_env_worktrees[tid] = [
             line.split(" ", 1)[1] for line in porcelain.splitlines()
             if line.startswith("worktree ")]
-        v4_call(self.agorad.port, "message", "create",
-                {"channel": "task", "kind": "note", "body": report,
-                 "task_id": tid},
-                token, sid, operation_id=f"e2e-note-{tid}")
-        row = v4_call(self.agorad.port, "task", "get", {"task_id": tid},
-                      token, sid)
-        v4_call(self.agorad.port, "task", "complete",
-                {"task_id": tid, "expected_version": row["version"],
-                 "result": {"kind": "commit", "sha": sha}},
-                token, sid, operation_id=f"e2e-complete-{tid}")
+        status, payload = self.agorad.call(
+            "/post", {"task": tid, "kind": "note", "body": report}, token)
+        assert status == 200, payload
+        status, payload = self.agorad.call(
+            "/post", {"task": tid, "kind": "done", "body": sha}, token)
+        assert status == 200 and payload.get("result") == "accepted", payload
         return sha, env_dir
 
     def stop(self):
@@ -525,9 +476,7 @@ class E2EEnv:
 
 
 @pytest.fixture()
-def env(tmp_path, monkeypatch):
-    # 零生产接触：夹具内拨掉继承的 AGORA_HOME（栈与客户端全显式 home）
-    monkeypatch.delenv("AGORA_HOME", raising=False)
+def env(tmp_path):
     e = E2EEnv(tmp_path)
     try:
         yield e
@@ -557,31 +506,33 @@ def test_full_chain_delivers_and_comments(env):
     row = env.agorad.row(tid)
     assert "Issue: #7" in row["goal"], "goal 契约保留 Issue trailer"
     assert "沉淀" in row["goal"], "goal 契约保留知识/经验沉淀要求"
-    assert row["delivery"]["target_branch"] == "issue/7-fix", \
-        "target_branch 落 delivery（4.0.0 形）"
-    assert row["delivery"]["deliverable"] == "external_branch"
-    assert row["verify"]["cmd"].endswith("test -f fix.txt"), \
-        "实例验收命令落地（base 守卫前缀可有）"
+    assert row["target_branch"] == "issue/7-fix"
+    assert row["deliverable"] == "external_branch"
 
     handoff, env_dir = env.worker_complete(
         tid, {"fix.txt": "fix\n", "tests/test_sample.py": "def test_ok():\n"},
         "fix issue#7", WORKER_REPORT)
-    env.agorad.wait_row(
+    env.agorad.wait_board(
         tid, lambda r: r["state"] == "done"
         and r["delivery"]["status"] == "awaiting_external",
-        what="done+awaiting_external（verify 过门）")
+        what="done+awaiting_external（评审锚/verify 过闸）")
 
     wait_until(lambda: env.entry(7).get("delivery_commit") == handoff,
                what="monitor 精确推送＋delivered 收口＋报告回评")
     row = env.agorad.row(tid)
     assert row["state"] == "closed"
     assert row["delivery"]["status"] == "delivered"
+
+    # 评审恒一次：worker 锚×1＋legacy review phase×0（计划锚例）
+    assert len(env.worker_anchor_writes) == 1
+    assert env.review_phase_calls == []
     # 默认分支 SHA 全程不动；远端引用只新增 issue/7-fix==handoff
     assert branch_sha(env.origin, DEFAULT_BRANCH) == env.base_sha
     assert remote_refs(env.origin, env.repo) == {
         **before_refs, f"refs/heads/issue/7-fix": handoff}
     # worker 零 push：env 不推远端（上面引用快照已证）；零嵌套 worktree
-    # （快照采集于 env 存活期——收口后服务回收 env 属正常语义）
+    # （快照采集于 env 存活期——收口后服务回收 env 属正常语义）：worktree
+    # 家族只含主检出与 env 自身，env 目录内部不得再有 worker 建的 worktree）
     assert env.worker_env_worktrees[tid] == [str(env.repo), str(env_dir)], \
         f"worker 不得建嵌套 worktree：{env.worker_env_worktrees[tid]}"
     # Gitea 回评：报告原样上墙，坑位行逐字保留（回评在 delivery_commit
@@ -600,9 +551,9 @@ def test_full_chain_delivers_and_comments(env):
 
 
 def test_out_of_band_round_verifies_zero_commits_with_exempt_flag(env):
-    """只读轮（deliverable_hint=out_of_band）验收＝零提交断言（起点 tip
-    锚），实例门不再跑；建单请求带豁免旗（base 探针跳过——断言在 base 恒
-    绿无判别力）。"""
+    """ag-e5d62a：只读轮（deliverable_hint=out_of_band）验收＝零提交断言
+    （起点 tip 锚，rev-list --count 恰为 0），实例门不再跑；建单请求带
+    豁免旗（F107 base 探针跳过——断言在 base 恒绿无判别力）。"""
     env.router = ScriptedRouter(decision=RouterDecision(
         action="dispatch", title="e2e readonly",
         goal="只读验证类：进仓勘察下结论，零提交，结论经汇报回填。\n"
@@ -615,29 +566,22 @@ def test_out_of_band_round_verifies_zero_commits_with_exempt_flag(env):
                timeout=env.turn_wait_s)
     tid = env.entry(9)["agora_task_id"]
     row = env.agorad.row(tid)
-    assert row["delivery"]["deliverable"] == "out_of_band"
+    assert row["deliverable"] == "out_of_band"
     assert row["verify"]["cmd"] == (
         f'test "$(git rev-list --count {env.base_sha}..HEAD)" -eq 0'), \
         "只读轮验收＝零提交断言（起点 tip 锚）"
     assert "fix.txt" not in row["verify"]["cmd"], "实例门不再跑"
-    assert row["verify"]["verify_base_exempt"] is True, "建单请求携带豁免旗"
+    assert row["verify_base_exempt"] is True, "建单请求携带豁免旗"
 
 
-# --- 场景 2：non_ff 真分叉 → diverged 终局 ---------------------------------------
+# --- 场景 2：non_ff 换基重排 ------------------------------------------------------
 
 
 def test_non_ff_diverged_terminal_blocks_for_human(env):
-    """F110：外部真分叉（远端 tip 与 handoff 互为兄弟提交）时，issue-agent
-    携 base 确认 → agora 祖先预判终局（blocked＋delivery failed，不进门
-    队列）；issue-agent 释放名额并回评面板求助，远端分支保持外部 tip 不被
-    改写。
-
-    已知缺口（agents-agora 上游缺陷候选，本单不改上游仓）：deliver 的
-    ancestry 判定在 store 写事务内直调 gitx.is_ancestor，Popen 被 UoW
-    守卫拒（UnitOfWorkViolation）→ 三分支落「外呼 port 宽拒」的
-    external_base，diverged 标签在 4.0.0 生产接线不可达（agents-agora
-    自测用 FakeAncestry 探不到）。调用方契约不受影响：两类标签都是
-    blocked/failed/人工跟进。"""
+    """F110：外部真分叉（远端 tip 与 handoff 互为兄弟提交）时，agora 在
+    task_deliver 确认点经祖先预判直接 diverged 终局——不再换基重排重验
+    （旧 F105 链路结构性不可达，白烧一次全量 verify）；issue-agent 释放
+    名额并回评面板求助，远端分支保持外部 tip 不被改写。"""
     env.start_orchestrator()
     env.open_issue(7)
     wait_until(lambda: env.turn_done(7), what="建单派发", timeout=env.turn_wait_s)
@@ -658,28 +602,28 @@ def test_non_ff_diverged_terminal_blocks_for_human(env):
 
     handoff, _ = env.worker_complete(tid, {"fix.txt": "fix\n"},
                                      "fix issue#7", WORKER_REPORT)
-    env.agorad.wait_row(
+    env.agorad.wait_board(
         tid, lambda r: r["state"] == "done"
         and r["delivery"]["status"] == "awaiting_external",
         what="首个 handoff")
     # monitor：首推 non_ff → 护栏不过（外部提交无 range-diff 对应）→
-    # task_deliver(non_ff, base=外部 tip) → agora 祖先预判终局（不进门
-    # 队列、不重排）。error 标签见本测试 docstring 的上游缺陷说明。
-    env.agorad.wait_row(
+    # task_deliver(non_ff, base=外部 tip) → agora F110 祖先预判直接
+    # diverged 终局（不进门队列、不重排、attempt 不轮转）。
+    env.agorad.wait_board(
         tid, lambda r: r["state"] == "blocked"
         and r["delivery"]["status"] == "failed",
-        what="F110 祖先预判终局")
+        what="F110 diverged 终局")
     row = env.agorad.row(tid)
     d = row["delivery"]
-    assert d["error"] in ("diverged", "external_base"), \
-        f"F110 终局错误面：{d}"
+    assert d["error"] == "diverged", f"F110 终局错误面：{d}"
+    assert d["attempt"] == 1, f"attempt 不轮转（零重排）：{d}"
     assert d["commit"] == handoff, f"handoff commit 留投影：{d}"
     assert env.entry(7).get("delivery_commit") is None, "未交付不落账"
     assert remote_refs(env.origin, env.repo)[
         f"refs/heads/issue/7-fix"] == external_base, \
         "远端保持外部 tip——diverged 绝不改写"
     wait_until(
-        lambda: any("卡住了" in body and tid in body
+        lambda: any("人工" in body and tid in body
                     for _, body in env.gitea.posts),
         what="blocked 面板求助（含处置指引）", timeout=env.turn_wait_s)
 
@@ -694,12 +638,13 @@ def test_restart_recovers_awaiting_external_without_duplicate(env):
     tid = env.entry(7)["agora_task_id"]
     handoff, _ = env.worker_complete(tid, {"fix.txt": "fix\n"},
                                      "fix issue#7", WORKER_REPORT)
-    env.agorad.wait_row(
+    env.agorad.wait_board(
         tid, lambda r: r["state"] == "done"
         and r["delivery"]["status"] == "awaiting_external",
         what="重启前 awaiting_external")
 
     env.stop_orchestrator()  # daemon 重启：monitor 线程/注册表全部清零
+    env.worker_anchor_writes.clear()
     env.start_orchestrator()
     assert env.agorad.task_count() == 1, "重启恢复不得重复建单"
     assert env.entry(7)["agora_task_id"] == tid
@@ -713,6 +658,7 @@ def test_restart_recovers_awaiting_external_without_duplicate(env):
         f"refs/heads/issue/7-fix"] == handoff
     wait_until(lambda: any("根因" in body for _, body in env.gitea.posts),
                what="恢复交付后报告回评")  # 回评在落账后异步发生
+    assert env.worker_anchor_writes == [], "重启不重跑 worker 侧任何动作"
 
 
 # --- 场景 4：create 后崩溃（client_key 幂等取回）--------------------------------
